@@ -1,0 +1,22 @@
+# Build output
+bin/
+obj/
+publish/
+publish-check/
+publish-check2/
+dist/
+LanFileServer-Package/
+LanFileServer-Package.zip
+
+# Local configuration and secrets
+lanfileserver.config.json
+
+# Visual Studio / user state
+.vs/
+*.user
+*.suo
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak

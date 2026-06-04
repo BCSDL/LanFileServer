@@ -1,0 +1,711 @@
+using System.Text.Json;
+
+namespace LanFileServer;
+
+/// <summary>
+/// Thread-safe store for device configuration, client authorization, pairing state, temp shares, and access logs.
+/// </summary>
+public sealed class ServerStore
+{
+    private readonly object _sync = new();
+    private readonly JsonSerializerOptions _jsonOptions = new()
+    {
+        WriteIndented = true
+    };
+    private readonly List<PairTicket> _pairTickets = new();
+    private readonly List<PendingPairRequest> _pairRequests = new();
+
+    private ServerConfig _config;
+
+    /// <summary>Loads existing configuration or creates a new local server configuration.</summary>
+    public ServerStore(string contentRootPath)
+    {
+        ConfigPath = AppPaths.ConfigPath;
+        _config = LoadOrCreateConfig();
+    }
+
+    /// <summary>The JSON configuration path currently used by the service.</summary>
+    public string ConfigPath { get; }
+
+    /// <summary>Returns a deep copy of the current configuration for read-only use by handlers.</summary>
+    public ServerConfig Snapshot()
+    {
+        lock (_sync)
+        {
+            return JsonSerializer.Deserialize<ServerConfig>(
+                JsonSerializer.Serialize(_config, _jsonOptions),
+                _jsonOptions) ?? new ServerConfig();
+        }
+    }
+
+    /// <summary>The admin bearer token used by the local management UI.</summary>
+    public string AdminToken
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _config.AdminToken;
+            }
+        }
+    }
+
+    /// <summary>The HTTP port loaded from configuration.</summary>
+    public int Port
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _config.Port;
+            }
+        }
+    }
+
+    /// <summary>Authenticates an HTTP request against the admin token or paired client token hashes.</summary>
+    public AuthContext Authenticate(HttpRequest request)
+    {
+        string token = SecurityHelpers.ExtractBearerToken(request);
+
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            return new AuthContext();
+        }
+
+        lock (_sync)
+        {
+            if (string.Equals(token, _config.AdminToken, StringComparison.Ordinal))
+            {
+                return new AuthContext
+                {
+                    IsAuthenticated = true,
+                    IsAdmin = true,
+                    ActorId = "admin",
+                    ActorName = "Windows 管理员",
+                    Permission = Permissions.Admin
+                };
+            }
+
+            string tokenHash = SecurityHelpers.Sha256(token);
+            var client = _config.Clients.FirstOrDefault(x =>
+                x.Enabled && string.Equals(x.TokenHash, tokenHash, StringComparison.OrdinalIgnoreCase));
+
+            if (client == null)
+            {
+                return new AuthContext();
+            }
+
+            client.LastSeenAt = DateTime.UtcNow;
+            SaveLocked();
+
+            return new AuthContext
+            {
+                IsAuthenticated = true,
+                ActorId = client.ClientId,
+                ActorName = client.ClientName,
+                Permission = Permissions.Normalize(client.Permission),
+                Client = client
+            };
+        }
+    }
+
+    /// <summary>Finds a shared root by id.</summary>
+    public SharedRoot? FindRoot(string rootId)
+    {
+        lock (_sync)
+        {
+            return _config.SharedRoots.FirstOrDefault(x =>
+                string.Equals(x.Id, rootId, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    /// <summary>Returns the first configured shared root, used when clients omit rootId.</summary>
+    public SharedRoot? FirstRoot()
+    {
+        lock (_sync)
+        {
+            return _config.SharedRoots.FirstOrDefault();
+        }
+    }
+
+    /// <summary>Updates device metadata such as the advertised server name.</summary>
+    public ServerConfig UpdateDevice(DeviceUpdateRequest request)
+    {
+        lock (_sync)
+        {
+            string? name = request.ServerName?.Trim();
+            if (!string.IsNullOrWhiteSpace(name))
+            {
+                _config.ServerName = name;
+            }
+
+            SaveLocked();
+            return Snapshot();
+        }
+    }
+
+    /// <summary>Adds a new shared root, creating the directory when needed.</summary>
+    public SharedRoot AddRoot(AddRootRequest request)
+    {
+        string? physicalPath = request.Path?.Trim();
+        if (string.IsNullOrWhiteSpace(physicalPath))
+        {
+            throw new InvalidOperationException("共享路径不能为空");
+        }
+
+        string fullPath = Path.GetFullPath(physicalPath);
+        Directory.CreateDirectory(fullPath);
+
+        var root = new SharedRoot
+        {
+            Id = SecurityHelpers.NewId("root", 5),
+            Name = string.IsNullOrWhiteSpace(request.Name) ? Path.GetFileName(fullPath.TrimEnd(Path.DirectorySeparatorChar)) : request.Name.Trim(),
+            PhysicalPath = fullPath,
+            Permission = Permissions.Normalize(request.Permission),
+            CreatedAt = DateTime.UtcNow
+        };
+
+        lock (_sync)
+        {
+            _config.SharedRoots.Add(root);
+            SaveLocked();
+        }
+
+        return root;
+    }
+
+    /// <summary>Updates a shared root's name, physical path, or permission.</summary>
+    public SharedRoot? UpdateRoot(string rootId, UpdateRootRequest request)
+    {
+        lock (_sync)
+        {
+            var root = _config.SharedRoots.FirstOrDefault(x =>
+                string.Equals(x.Id, rootId, StringComparison.OrdinalIgnoreCase));
+            if (root == null)
+            {
+                return null;
+            }
+
+            if (!string.IsNullOrWhiteSpace(request.Name))
+            {
+                root.Name = request.Name.Trim();
+            }
+
+            if (!string.IsNullOrWhiteSpace(request.Path))
+            {
+                string fullPath = Path.GetFullPath(request.Path.Trim());
+                Directory.CreateDirectory(fullPath);
+                root.PhysicalPath = fullPath;
+            }
+
+            if (!string.IsNullOrWhiteSpace(request.Permission))
+            {
+                root.Permission = Permissions.Normalize(request.Permission);
+            }
+
+            SaveLocked();
+            return root;
+        }
+    }
+
+    /// <summary>Removes a shared root by id.</summary>
+    public bool RemoveRoot(string rootId)
+    {
+        lock (_sync)
+        {
+            int removed = _config.SharedRoots.RemoveAll(x =>
+                string.Equals(x.Id, rootId, StringComparison.OrdinalIgnoreCase));
+            if (removed > 0)
+            {
+                SaveLocked();
+            }
+
+            return removed > 0;
+        }
+    }
+
+    /// <summary>Creates a short-lived pairing ticket and code for QR-based device pairing.</summary>
+    public PairTicket CreatePairTicket(TimeSpan ttl)
+    {
+        CleanupExpiredPairs();
+
+        var ticket = new PairTicket
+        {
+            TicketId = SecurityHelpers.NewId("pair", 6),
+            PairCode = SecurityHelpers.NewPairCode(),
+            CreatedAt = DateTime.UtcNow,
+            ExpiresAt = DateTime.UtcNow.Add(ttl)
+        };
+
+        lock (_sync)
+        {
+            _pairTickets.Add(ticket);
+        }
+
+        return ticket;
+    }
+
+    /// <summary>Creates a pending pairing request after validating the submitted pair code.</summary>
+    public PendingPairRequest CreatePairRequest(PairRequest request)
+    {
+        CleanupExpiredPairs();
+
+        string pairCode = request.PairCode?.Trim() ?? "";
+        string clientId = string.IsNullOrWhiteSpace(request.ClientId)
+            ? SecurityHelpers.NewId("client", 8)
+            : request.ClientId.Trim();
+        string clientName = string.IsNullOrWhiteSpace(request.ClientName)
+            ? "Android Client"
+            : request.ClientName.Trim();
+
+        lock (_sync)
+        {
+            var ticket = _pairTickets.FirstOrDefault(x =>
+                string.Equals(x.PairCode, pairCode, StringComparison.Ordinal) &&
+                x.ExpiresAt > DateTime.UtcNow);
+
+            if (ticket == null)
+            {
+                throw new InvalidOperationException("配对码不存在或已过期");
+            }
+
+            var pending = new PendingPairRequest
+            {
+                RequestId = SecurityHelpers.NewId("request", 7),
+                TicketId = ticket.TicketId,
+                PairCode = pairCode,
+                ClientId = clientId,
+                ClientName = clientName,
+                CreatedAt = DateTime.UtcNow,
+                ExpiresAt = ticket.ExpiresAt
+            };
+
+            _pairRequests.Add(pending);
+            return pending;
+        }
+    }
+
+    /// <summary>Returns pending and recently handled pairing requests sorted newest first.</summary>
+    public List<PendingPairRequest> PairRequests()
+    {
+        CleanupExpiredPairs();
+
+        lock (_sync)
+        {
+            return _pairRequests
+                .OrderByDescending(x => x.CreatedAt)
+                .ToList();
+        }
+    }
+
+    /// <summary>Returns the current status of a pairing request.</summary>
+    public PendingPairRequest? PairStatus(string requestId)
+    {
+        CleanupExpiredPairs();
+
+        lock (_sync)
+        {
+            return _pairRequests.FirstOrDefault(x =>
+                string.Equals(x.RequestId, requestId, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    /// <summary>Approves a pending pairing request and issues a new client token.</summary>
+    public PendingPairRequest? ApprovePairRequest(string requestId, string? permission)
+    {
+        CleanupExpiredPairs();
+
+        lock (_sync)
+        {
+            var pending = _pairRequests.FirstOrDefault(x =>
+                string.Equals(x.RequestId, requestId, StringComparison.OrdinalIgnoreCase));
+            if (pending == null || pending.Status != PairStatuses.Pending)
+            {
+                return pending;
+            }
+
+            string token = SecurityHelpers.NewToken();
+            string normalizedPermission = Permissions.Normalize(permission);
+
+            var existing = _config.Clients.FirstOrDefault(x =>
+                string.Equals(x.ClientId, pending.ClientId, StringComparison.OrdinalIgnoreCase));
+
+            if (existing == null)
+            {
+                _config.Clients.Add(new AuthorizedClient
+                {
+                    ClientId = pending.ClientId,
+                    ClientName = pending.ClientName,
+                    Permission = normalizedPermission,
+                    TokenHash = SecurityHelpers.Sha256(token),
+                    Enabled = true,
+                    CreatedAt = DateTime.UtcNow,
+                    LastSeenAt = DateTime.UtcNow
+                });
+            }
+            else
+            {
+                existing.ClientName = pending.ClientName;
+                existing.Permission = normalizedPermission;
+                existing.TokenHash = SecurityHelpers.Sha256(token);
+                existing.Enabled = true;
+                existing.LastSeenAt = DateTime.UtcNow;
+            }
+
+            pending.Permission = normalizedPermission;
+            pending.IssuedToken = token;
+            pending.Status = PairStatuses.Approved;
+            SaveLocked();
+            return pending;
+        }
+    }
+
+    /// <summary>Marks a pending pairing request as denied.</summary>
+    public PendingPairRequest? DenyPairRequest(string requestId)
+    {
+        CleanupExpiredPairs();
+
+        lock (_sync)
+        {
+            var pending = _pairRequests.FirstOrDefault(x =>
+                string.Equals(x.RequestId, requestId, StringComparison.OrdinalIgnoreCase));
+            if (pending == null)
+            {
+                return null;
+            }
+
+            pending.Status = PairStatuses.Denied;
+            return pending;
+        }
+    }
+
+    /// <summary>Returns paired clients sorted newest first.</summary>
+    public List<AuthorizedClient> Clients()
+    {
+        lock (_sync)
+        {
+            return _config.Clients.OrderByDescending(x => x.CreatedAt).ToList();
+        }
+    }
+
+    /// <summary>Updates an authorized client's permission or enabled state.</summary>
+    public AuthorizedClient? UpdateClient(string clientId, ClientPermissionRequest request)
+    {
+        lock (_sync)
+        {
+            var client = _config.Clients.FirstOrDefault(x =>
+                string.Equals(x.ClientId, clientId, StringComparison.OrdinalIgnoreCase));
+            if (client == null)
+            {
+                return null;
+            }
+
+            if (!string.IsNullOrWhiteSpace(request.Permission))
+            {
+                client.Permission = Permissions.Normalize(request.Permission);
+            }
+
+            if (request.Enabled.HasValue)
+            {
+                client.Enabled = request.Enabled.Value;
+            }
+
+            SaveLocked();
+            return client;
+        }
+    }
+
+    /// <summary>Removes a paired client's authorization.</summary>
+    public bool RemoveClient(string clientId)
+    {
+        lock (_sync)
+        {
+            int removed = _config.Clients.RemoveAll(x =>
+                string.Equals(x.ClientId, clientId, StringComparison.OrdinalIgnoreCase));
+            if (removed > 0)
+            {
+                SaveLocked();
+            }
+
+            return removed > 0;
+        }
+    }
+
+    /// <summary>Creates a temporary share from selected files or folders inside configured shared roots.</summary>
+    public TempShare CreateTempShare(TempShareCreateRequest request)
+    {
+        var items = request.Items
+            .Where(x => !string.IsNullOrWhiteSpace(x.RootId))
+            .Select(x => new FileSelection { RootId = x.RootId.Trim(), Path = x.Path?.Trim() ?? "" })
+            .DistinctBy(x => $"{x.RootId}:{x.Path}", StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (items.Count == 0)
+        {
+            throw new InvalidOperationException("临时分享至少需要选择一个文件或文件夹");
+        }
+
+        int ttl = Math.Clamp(request.TtlMinutes ?? 30, 1, 24 * 60);
+        var share = new TempShare
+        {
+            Id = SecurityHelpers.NewId("share", 6),
+            Name = string.IsNullOrWhiteSpace(request.Name) ? "临时分享" : request.Name.Trim(),
+            Key = SecurityHelpers.NewToken(18),
+            Items = items,
+            CreatedAt = DateTime.UtcNow,
+            ExpiresAt = DateTime.UtcNow.AddMinutes(ttl)
+        };
+
+        lock (_sync)
+        {
+            _config.TempShares.Add(share);
+            SaveLocked();
+        }
+
+        return share;
+    }
+
+    /// <summary>Creates a temporary share for an arbitrary Explorer right-click path.</summary>
+    public TempShare CreateTempShareForPath(string physicalPath, string? name, int? ttlMinutes)
+    {
+        return CreateTempShareForPaths(new[] { physicalPath }, name, ttlMinutes);
+    }
+
+    /// <summary>Creates a temporary share for one or more arbitrary Explorer right-click paths.</summary>
+    public TempShare CreateTempShareForPaths(IEnumerable<string> physicalPaths, string? name, int? ttlMinutes)
+    {
+        var fullPaths = physicalPaths
+            .Where(path => !string.IsNullOrWhiteSpace(path))
+            .Select(path => Path.GetFullPath(path.Trim()))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (fullPaths.Count == 0)
+        {
+            throw new InvalidOperationException("临时分享至少需要选择一个文件或文件夹");
+        }
+
+        foreach (string fullPath in fullPaths)
+        {
+            if (!File.Exists(fullPath) && !Directory.Exists(fullPath))
+            {
+                throw new FileNotFoundException("要分享的文件或文件夹不存在", fullPath);
+            }
+        }
+
+        int ttl = Math.Clamp(ttlMinutes ?? 30, 1, 24 * 60);
+        string displayName = string.IsNullOrWhiteSpace(name)
+            ? DefaultTempShareName(fullPaths)
+            : name.Trim();
+
+        var share = new TempShare
+        {
+            Id = SecurityHelpers.NewId("share", 6),
+            Name = string.IsNullOrWhiteSpace(displayName) ? "临时分享" : displayName,
+            Key = SecurityHelpers.NewToken(18),
+            CreatedAt = DateTime.UtcNow,
+            ExpiresAt = DateTime.UtcNow.AddMinutes(ttl),
+            Items = fullPaths.Select((fullPath, index) =>
+                new FileSelection
+                {
+                    RootId = "direct",
+                    Path = DirectShareItemPath(fullPath, index, fullPaths.Count),
+                    PhysicalPath = fullPath
+                }).ToList()
+        };
+
+        lock (_sync)
+        {
+            _config.TempShares.Add(share);
+            SaveLocked();
+        }
+
+        return share;
+    }
+
+    private static string DefaultTempShareName(IReadOnlyCollection<string> fullPaths)
+    {
+        if (fullPaths.Count == 1)
+        {
+            string fullPath = fullPaths.First();
+            return Path.GetFileName(fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+        }
+
+        return $"临时分享 {fullPaths.Count} 个项目";
+    }
+
+    private static string DirectShareItemPath(string fullPath, int index, int totalCount)
+    {
+        string name = Path.GetFileName(fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+        return totalCount == 1 ? name : $"{index + 1:D2}-{name}";
+    }
+
+    /// <summary>Returns temporary shares sorted newest first.</summary>
+    public List<TempShare> TempShares()
+    {
+        lock (_sync)
+        {
+            return _config.TempShares
+                .OrderByDescending(x => x.CreatedAt)
+                .ToList();
+        }
+    }
+
+    /// <summary>Returns a live temporary share only when id, key, expiry, and revocation status are valid.</summary>
+    public TempShare? GetTempShare(string id, string? key)
+    {
+        lock (_sync)
+        {
+            var share = _config.TempShares.FirstOrDefault(x =>
+                string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase));
+
+            if (share == null || share.Revoked || share.ExpiresAt <= DateTime.UtcNow)
+            {
+                return null;
+            }
+
+            if (!string.Equals(share.Key, key ?? "", StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            return share;
+        }
+    }
+
+    /// <summary>Revokes a temporary share so its link can no longer be used.</summary>
+    public bool RevokeTempShare(string id)
+    {
+        lock (_sync)
+        {
+            var share = _config.TempShares.FirstOrDefault(x =>
+                string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase));
+            if (share == null)
+            {
+                return false;
+            }
+
+            share.Revoked = true;
+            SaveLocked();
+            return true;
+        }
+    }
+
+    /// <summary>Increments the download counter for a temporary share.</summary>
+    public void IncrementTempShareDownload(string id)
+    {
+        lock (_sync)
+        {
+            var share = _config.TempShares.FirstOrDefault(x =>
+                string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase));
+            if (share != null)
+            {
+                share.DownloadCount += 1;
+                SaveLocked();
+            }
+        }
+    }
+
+    /// <summary>Adds a bounded audit log entry for user-visible or security-relevant operations.</summary>
+    public void AddLog(HttpRequest request, AuthContext auth, string action, string target, string result)
+    {
+        lock (_sync)
+        {
+            _config.AccessLogs.Add(new AccessLogEntry
+            {
+                Time = DateTime.UtcNow,
+                ActorId = auth.ActorId,
+                ActorName = auth.ActorName,
+                Action = action,
+                Target = target,
+                Result = result,
+                RemoteIp = request.HttpContext.Connection.RemoteIpAddress?.ToString() ?? ""
+            });
+
+            if (_config.AccessLogs.Count > 300)
+            {
+                _config.AccessLogs = _config.AccessLogs
+                    .OrderByDescending(x => x.Time)
+                    .Take(300)
+                    .OrderBy(x => x.Time)
+                    .ToList();
+            }
+
+            SaveLocked();
+        }
+    }
+
+    private ServerConfig LoadOrCreateConfig()
+    {
+        if (File.Exists(ConfigPath))
+        {
+            string json = File.ReadAllText(ConfigPath);
+            var config = JsonSerializer.Deserialize<ServerConfig>(json, _jsonOptions);
+            if (config != null)
+            {
+                EnsureConfig(config);
+                return config;
+            }
+        }
+
+        var created = new ServerConfig
+        {
+            Version = 1,
+            ServerId = SecurityHelpers.NewId("server", 8),
+            ServerName = Environment.MachineName,
+            AdminToken = SecurityHelpers.NewToken(),
+            Port = 5000
+        };
+
+        EnsureConfig(created);
+        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(created, _jsonOptions));
+        return created;
+    }
+
+    private static void EnsureConfig(ServerConfig config)
+    {
+        if (string.IsNullOrWhiteSpace(config.ServerId))
+        {
+            config.ServerId = SecurityHelpers.NewId("server", 8);
+        }
+
+        if (string.IsNullOrWhiteSpace(config.ServerName))
+        {
+            config.ServerName = Environment.MachineName;
+        }
+
+        if (string.IsNullOrWhiteSpace(config.AdminToken))
+        {
+            config.AdminToken = SecurityHelpers.NewToken();
+        }
+
+        if (config.Port <= 0)
+        {
+            config.Port = 5000;
+        }
+
+        config.SharedRoots ??= new List<SharedRoot>();
+        config.Clients ??= new List<AuthorizedClient>();
+        config.TempShares ??= new List<TempShare>();
+        config.AccessLogs ??= new List<AccessLogEntry>();
+    }
+
+    private void CleanupExpiredPairs()
+    {
+        lock (_sync)
+        {
+            DateTime now = DateTime.UtcNow;
+            foreach (var request in _pairRequests.Where(x => x.Status == PairStatuses.Pending && x.ExpiresAt <= now))
+            {
+                request.Status = PairStatuses.Expired;
+            }
+
+            _pairTickets.RemoveAll(x => x.ExpiresAt <= now);
+        }
+    }
+
+    private void SaveLocked()
+    {
+        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(_config, _jsonOptions));
+    }
+}

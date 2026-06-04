@@ -1,0 +1,563 @@
+using System.Text.Encodings.Web;
+
+namespace LanFileServer;
+
+/// <summary>
+/// Generates the small HTML pages served directly by the local backend.
+/// </summary>
+public static class HtmlPages
+{
+    /// <summary>Returns the public landing page shown at the service root.</summary>
+    public static string Home()
+    {
+        return """
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>局域网安全文件访问</title>
+    <style>
+        body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; background: #f7f8fa; color: #1f2933; }
+        main { max-width: 860px; margin: 0 auto; padding: 32px 20px; }
+        h1 { font-size: 28px; margin: 0 0 12px; }
+        p { color: #596579; line-height: 1.7; }
+        a { color: #0f766e; font-weight: 650; }
+        .panel { background: #fff; border: 1px solid #dfe3e8; border-radius: 8px; padding: 18px; margin-top: 18px; }
+        code { background: #eef2f6; border-radius: 4px; padding: 2px 6px; }
+    </style>
+</head>
+<body>
+    <main>
+        <h1>局域网安全文件访问服务</h1>
+        <p>这是 Windows 服务端。普通用户可以通过临时分享二维码访问结果文件；已配对客户端可以通过专属 token 浏览、缓存、上传或下载授权目录。</p>
+        <div class="panel">
+            <p><a href="/admin">进入本地管理程序</a></p>
+            <p>客户端发现接口：<code>/api/device</code></p>
+            <p>文件访问接口：<code>/api/files</code>、<code>/api/download</code>、<code>/api/upload</code></p>
+        </div>
+    </main>
+</body>
+</html>
+""";
+    }
+
+    /// <summary>Returns the browser page for a temporary share link.</summary>
+    public static string TempShare(TempShare share)
+    {
+        string rows = string.Join("", share.Items.Select(item =>
+        {
+            string name = TempShareItemDisplayName(item);
+            string href = $"/share/{Uri.EscapeDataString(share.Id)}/download?key={Uri.EscapeDataString(share.Key)}&rootId={Uri.EscapeDataString(item.RootId)}&path={Uri.EscapeDataString(item.Path)}";
+            return $"""
+            <li><span>{HtmlEncoder.Default.Encode(name)}</span><a href="{href}">下载</a></li>
+            """;
+        }));
+        string downloadAll = share.Items.Count > 1
+            ? $"""<a class="download-all" href="/share/{Uri.EscapeDataString(share.Id)}/download-all?key={Uri.EscapeDataString(share.Key)}">全部打包下载</a>"""
+            : "";
+
+        return $$"""
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{HtmlEncoder.Default.Encode(share.Name)}}</title>
+    <style>
+        body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; background: #f7f8fa; color: #1f2933; }
+        main { max-width: 820px; margin: 0 auto; padding: 28px 18px; }
+        h1 { font-size: 24px; margin: 0 0 8px; }
+        .muted { color: #667085; }
+        ul { list-style: none; padding: 0; margin: 18px 0 0; border: 1px solid #dfe3e8; border-radius: 8px; overflow: hidden; background: #fff; }
+        li { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 14px; border-bottom: 1px solid #edf0f3; }
+        li:last-child { border-bottom: 0; }
+        a { color: #0f766e; font-weight: 650; text-decoration: none; white-space: nowrap; }
+        .download-all { display: inline-flex; margin-top: 8px; padding: 9px 12px; border: 1px solid #0f766e; border-radius: 6px; }
+        span { word-break: break-all; }
+    </style>
+</head>
+<body>
+    <main>
+        <h1>{{HtmlEncoder.Default.Encode(share.Name)}}</h1>
+        <p class="muted">此链接将在 {{share.ExpiresAt.ToLocalTime():yyyy-MM-dd HH:mm:ss}} 过期。</p>
+        {{downloadAll}}
+        <ul>
+            {{rows}}
+        </ul>
+    </main>
+</body>
+</html>
+""";
+    }
+
+    private static string TempShareItemDisplayName(FileSelection item)
+    {
+        if (!string.IsNullOrWhiteSpace(item.PhysicalPath))
+        {
+            string name = Path.GetFileName(item.PhysicalPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            return string.IsNullOrWhiteSpace(name) ? item.Path : name;
+        }
+
+        return string.IsNullOrWhiteSpace(item.Path) ? "/" : item.Path;
+    }
+
+    /// <summary>Returns the local admin page used by non-technical operators.</summary>
+    public static string Admin()
+    {
+        return """
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>LanFileServer 管理程序</title>
+    <style>
+        :root { --bg: #f6f7f9; --panel: #fff; --line: #d9dee7; --text: #1f2933; --muted: #667085; --accent: #0f766e; --danger: #b42318; --soft: #ecfdf3; }
+        * { box-sizing: border-box; }
+        body { margin: 0; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 14px; }
+        header { background: var(--panel); border-bottom: 1px solid var(--line); padding: 14px 18px; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+        h1 { margin: 0; font-size: 18px; }
+        h2 { margin: 0 0 12px; font-size: 15px; }
+        main { max-width: 1240px; margin: 0 auto; padding: 16px; display: grid; gap: 12px; }
+        .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+        .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px; }
+        .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+        input, select { height: 34px; border: 1px solid var(--line); border-radius: 6px; padding: 0 9px; min-width: 160px; background: #fff; color: var(--text); }
+        input[type="checkbox"] { min-width: auto; height: auto; }
+        button { min-height: 34px; border: 1px solid var(--line); border-radius: 6px; padding: 0 11px; background: #fff; color: var(--text); cursor: pointer; }
+        button:hover:not(:disabled) { border-color: #98a2b3; }
+        button:disabled { color: #98a2b3; background: #f2f4f7; cursor: not-allowed; }
+        .primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+        .danger { border-color: #f1b7b2; background: #fff1f0; color: var(--danger); }
+        .muted { color: var(--muted); }
+        .status { min-height: 22px; color: var(--muted); }
+        .ok { color: var(--accent); }
+        .err { color: var(--danger); }
+        table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+        th, td { border-bottom: 1px solid #edf0f3; padding: 8px; text-align: left; vertical-align: middle; word-break: break-all; }
+        th { background: #f2f4f7; color: #475467; font-size: 12px; }
+        tr.selected td { background: var(--soft); }
+        .table-wrap { overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
+        .name-btn { border: 0; background: transparent; color: #155eef; padding: 0; min-height: 0; text-align: left; white-space: normal; }
+        .qr { width: 220px; height: 220px; image-rendering: pixelated; border: 1px solid var(--line); border-radius: 8px; background: #fff; padding: 8px; }
+        .two-col { display: grid; grid-template-columns: 260px 1fr; gap: 12px; align-items: start; }
+        @media (max-width: 900px) { .grid, .two-col { grid-template-columns: 1fr; } header { align-items: stretch; } input, select, button { flex: 1 1 130px; min-width: 0; } }
+    </style>
+</head>
+<body>
+<header>
+    <h1>LanFileServer 管理程序</h1>
+    <div class="row" style="margin:0">
+        <input id="token" type="password" placeholder="管理密钥">
+        <button id="save-token">保存密钥</button>
+        <a href="/">首页</a>
+    </div>
+</header>
+<main>
+    <section class="panel">
+        <h2>设备设置</h2>
+        <div class="row">
+            <input id="server-name" placeholder="设备名称">
+            <button id="save-device" class="primary">保存设备名</button>
+            <span id="device-info" class="muted"></span>
+        </div>
+        <div class="status" id="status"></div>
+    </section>
+
+    <section class="grid">
+        <div class="panel">
+            <h2>共享路径</h2>
+            <div class="row">
+                <input id="root-name" placeholder="显示名称">
+                <input id="root-path" placeholder="例如 D:\AndroidShare">
+                <select id="root-permission">
+                    <option value="readwrite">读写</option>
+                    <option value="readonly">只读</option>
+                </select>
+                <button id="add-root" class="primary">添加路径</button>
+            </div>
+            <div class="table-wrap">
+                <table>
+                    <thead><tr><th style="width:22%">名称</th><th>路径</th><th style="width:90px">权限</th><th style="width:80px">操作</th></tr></thead>
+                    <tbody id="roots"></tbody>
+                </table>
+            </div>
+        </div>
+
+        <div class="panel">
+            <h2>客户端授权</h2>
+            <div class="table-wrap">
+                <table>
+                    <thead><tr><th>客户端</th><th style="width:90px">权限</th><th style="width:80px">状态</th><th style="width:120px">操作</th></tr></thead>
+                    <tbody id="clients"></tbody>
+                </table>
+            </div>
+        </div>
+    </section>
+
+    <section class="panel">
+        <h2>文件管理</h2>
+        <div class="row">
+            <select id="root-select"></select>
+            <span id="current-path" class="muted">/</span>
+            <span id="selection-count" class="muted">已选 0 项</span>
+        </div>
+        <div class="row">
+            <button id="parent">上一级</button>
+            <button id="refresh">刷新</button>
+            <button id="upload" class="primary">上传文件</button>
+            <button id="zip" disabled>下载所选</button>
+            <button id="temp-share" disabled>生成临时分享二维码</button>
+            <button id="delete" class="danger" disabled>删除所选</button>
+            <input id="file-input" type="file" multiple hidden>
+        </div>
+        <div class="table-wrap">
+            <table>
+                <thead><tr><th style="width:46px"><input id="select-all" type="checkbox"></th><th>名称</th><th style="width:90px">类型</th><th style="width:110px">大小</th><th style="width:170px">修改时间</th></tr></thead>
+                <tbody id="files"><tr><td colspan="5" class="muted">请选择共享路径</td></tr></tbody>
+            </table>
+        </div>
+    </section>
+
+    <section class="grid">
+        <div class="panel">
+            <h2>设备配对二维码</h2>
+            <div class="two-col">
+                <div>
+                    <button id="make-pair" class="primary">生成配对二维码</button>
+                    <p class="muted">二维码有效期 2 分钟。客户端扫码后，下面会出现待确认请求。</p>
+                    <img id="pair-qr" class="qr" alt="配对二维码" hidden>
+                    <p id="pair-code" class="muted"></p>
+                </div>
+                <div class="table-wrap">
+                    <table>
+                        <thead><tr><th>客户端</th><th style="width:90px">状态</th><th style="width:180px">操作</th></tr></thead>
+                        <tbody id="pair-requests"></tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <div class="panel">
+            <h2>临时分享</h2>
+            <div id="share-result"></div>
+            <div class="table-wrap">
+                <table>
+                    <thead><tr><th>名称</th><th style="width:130px">过期</th><th style="width:80px">次数</th><th style="width:120px">操作</th></tr></thead>
+                    <tbody id="temp-shares"></tbody>
+                </table>
+            </div>
+        </div>
+    </section>
+
+    <section class="panel">
+        <h2>访问日志</h2>
+        <div class="table-wrap">
+            <table>
+                <thead><tr><th style="width:170px">时间</th><th style="width:130px">来源</th><th style="width:120px">动作</th><th>目标</th><th style="width:80px">结果</th></tr></thead>
+                <tbody id="logs"></tbody>
+            </table>
+        </div>
+    </section>
+</main>
+
+<script>
+const urlParams = new URLSearchParams(location.search);
+const tokenFromUrl = urlParams.get('token');
+if (tokenFromUrl) {
+    localStorage.setItem('lan-admin-token', tokenFromUrl);
+    history.replaceState(null, '', '/admin');
+}
+const state = { token: tokenFromUrl || localStorage.getItem('lan-admin-token') || '', config: null, path: '/', files: [], selected: new Set() };
+const $ = id => document.getElementById(id);
+$('token').value = state.token;
+
+function headers(json = false) {
+    const h = { Authorization: `Bearer ${state.token}` };
+    if (json) h['Content-Type'] = 'application/json';
+    return h;
+}
+
+function status(text, ok = true) {
+    $('status').textContent = text;
+    $('status').className = 'status ' + (ok ? 'ok' : 'err');
+}
+
+async function api(url, options = {}) {
+    const res = await fetch(url, options);
+    if (!res.ok) throw new Error(await res.text());
+    const type = res.headers.get('content-type') || '';
+    return type.includes('application/json') ? await res.json() : await res.text();
+}
+
+function fmtTime(value) {
+    if (!value) return '-';
+    return new Date(value).toLocaleString();
+}
+
+function fmtSize(bytes) {
+    if (!bytes) return '-';
+    const units = ['B', 'KB', 'MB', 'GB'];
+    let size = bytes, i = 0;
+    while (size >= 1024 && i < units.length - 1) { size /= 1024; i++; }
+    return `${size.toFixed(i ? 1 : 0)} ${units[i]}`;
+}
+
+function parentPath(path) {
+    const p = (path || '/').replace(/\/$/, '');
+    const i = p.lastIndexOf('/');
+    return i <= 0 ? '/' : p.slice(0, i);
+}
+
+function rootId() {
+    return $('root-select').value;
+}
+
+function selectedItems() {
+    return [...state.selected].map(value => {
+        const [rootId, ...rest] = value.split(':');
+        return { rootId, path: rest.join(':') };
+    });
+}
+
+async function loadConfig() {
+    state.config = await api('/api/admin/config', { headers: headers() });
+    $('server-name').value = state.config.serverName;
+    $('device-info').textContent = `${state.config.serverId} | ${state.config.host}:${state.config.port} | 配置: ${state.config.configPath}`;
+    renderRoots();
+    renderClients();
+    renderTempShares();
+    renderLogs();
+    await loadPairRequests();
+}
+
+function renderRoots() {
+    $('roots').innerHTML = '';
+    $('root-select').innerHTML = '';
+    for (const root of state.config.sharedRoots) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td>${root.name}</td><td>${root.physicalPath}</td><td>${root.permission}</td><td><button class="danger" data-id="${root.id}">删除</button></td>`;
+        tr.querySelector('button').onclick = () => deleteRoot(root.id);
+        $('roots').appendChild(tr);
+        const opt = document.createElement('option');
+        opt.value = root.id;
+        opt.textContent = `${root.name} (${root.permission})`;
+        $('root-select').appendChild(opt);
+    }
+    if (state.config.sharedRoots.length === 0) $('roots').innerHTML = '<tr><td colspan="4" class="muted">还没有共享路径，请先添加一个或多个文件路径。</td></tr>';
+}
+
+function renderClients() {
+    $('clients').innerHTML = '';
+    for (const c of state.config.clients) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td>${c.clientName}<br><span class="muted">${c.clientId}</span></td><td>${c.permission}</td><td>${c.enabled ? '启用' : '禁用'}</td><td><button data-id="${c.clientId}">${c.enabled ? '禁用' : '启用'}</button> <button class="danger" data-del="${c.clientId}">撤销</button></td>`;
+        tr.querySelector('[data-id]').onclick = () => updateClient(c.clientId, { enabled: !c.enabled });
+        tr.querySelector('[data-del]').onclick = () => revokeClient(c.clientId);
+        $('clients').appendChild(tr);
+    }
+    if (state.config.clients.length === 0) $('clients').innerHTML = '<tr><td colspan="4" class="muted">暂无已授权客户端。</td></tr>';
+}
+
+function renderTempShares() {
+    $('temp-shares').innerHTML = '';
+    for (const s of state.config.tempShares) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td><a href="${s.url}" target="_blank">${s.name}</a><br><span class="muted">${s.revoked ? '已撤销' : s.id}</span></td><td>${fmtTime(s.expiresAt)}</td><td>${s.downloadCount}</td><td><button class="danger" data-id="${s.id}">撤销</button></td>`;
+        tr.querySelector('button').onclick = () => revokeTempShare(s.id);
+        $('temp-shares').appendChild(tr);
+    }
+    if (state.config.tempShares.length === 0) $('temp-shares').innerHTML = '<tr><td colspan="4" class="muted">暂无临时分享。</td></tr>';
+}
+
+function renderLogs() {
+    $('logs').innerHTML = '';
+    for (const log of state.config.logs || []) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td>${fmtTime(log.time)}</td><td>${log.actorName || log.actorId}</td><td>${log.action}</td><td>${log.target}</td><td>${log.result}</td>`;
+        $('logs').appendChild(tr);
+    }
+    if (!state.config.logs?.length) $('logs').innerHTML = '<tr><td colspan="5" class="muted">暂无访问日志。</td></tr>';
+}
+
+async function loadFiles(path = state.path) {
+    if (!rootId()) return;
+    const data = await api(`/api/files?rootId=${encodeURIComponent(rootId())}&path=${encodeURIComponent(path)}`, { headers: headers() });
+    state.path = path || '/';
+    state.files = data;
+    state.selected.clear();
+    renderFiles();
+}
+
+function renderFiles() {
+    $('current-path').textContent = state.path;
+    $('files').innerHTML = '';
+    for (const file of state.files) {
+        const key = `${file.rootId}:${file.path.replace(/^\//, '')}`;
+        const tr = document.createElement('tr');
+        tr.dataset.key = key;
+        const name = file.type === 'folder'
+            ? `<button class="name-btn">${file.name}</button>`
+            : `<a href="/api/view?rootId=${encodeURIComponent(file.rootId)}&path=${encodeURIComponent(file.path)}" target="_blank">${file.name}</a>`;
+        tr.innerHTML = `<td><input type="checkbox"></td><td>${name}</td><td>${file.type === 'folder' ? '文件夹' : '文件'}</td><td>${fmtSize(file.size)}</td><td>${fmtTime(file.modifiedTime)}</td>`;
+        tr.querySelector('input').onchange = e => { e.target.checked ? state.selected.add(key) : state.selected.delete(key); updateSelection(); };
+        if (file.type === 'folder') tr.querySelector('.name-btn').onclick = () => loadFiles(file.path);
+        $('files').appendChild(tr);
+    }
+    if (state.files.length === 0) $('files').innerHTML = '<tr><td colspan="5" class="muted">当前文件夹为空。</td></tr>';
+    updateSelection();
+}
+
+function updateSelection() {
+    const count = state.selected.size;
+    $('selection-count').textContent = `已选 ${count} 项`;
+    $('zip').disabled = count === 0;
+    $('delete').disabled = count === 0;
+    $('temp-share').disabled = count === 0;
+    $('select-all').checked = state.files.length > 0 && count === state.files.length;
+    for (const tr of document.querySelectorAll('#files tr[data-key]')) tr.classList.toggle('selected', state.selected.has(tr.dataset.key));
+}
+
+async function loadPairRequests() {
+    if (!state.token) return;
+    const rows = await api('/api/admin/pairing/requests', { headers: headers() });
+    $('pair-requests').innerHTML = '';
+    for (const r of rows) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td>${r.clientName}<br><span class="muted">${r.clientId}</span></td><td>${r.status}</td><td>${r.status === 'pending' ? `<button data-r="${r.requestId}" data-p="readonly">只读</button> <button data-r="${r.requestId}" data-p="readwrite">读写</button> <button class="danger" data-d="${r.requestId}">拒绝</button>` : '-'}</td>`;
+        for (const btn of tr.querySelectorAll('[data-r]')) btn.onclick = () => approvePair(btn.dataset.r, btn.dataset.p);
+        const deny = tr.querySelector('[data-d]');
+        if (deny) deny.onclick = () => denyPair(deny.dataset.d);
+        $('pair-requests').appendChild(tr);
+    }
+    if (rows.length === 0) $('pair-requests').innerHTML = '<tr><td colspan="3" class="muted">暂无配对请求。</td></tr>';
+}
+
+async function deleteRoot(id) {
+    if (!confirm('确定删除这个共享路径配置吗？不会删除磁盘文件。')) return;
+    await api(`/api/admin/roots/${encodeURIComponent(id)}`, { method: 'DELETE', headers: headers() });
+    await loadConfig();
+}
+
+async function updateClient(id, body) {
+    await api(`/api/admin/clients/${encodeURIComponent(id)}`, { method: 'POST', headers: headers(true), body: JSON.stringify(body) });
+    await loadConfig();
+}
+
+async function revokeClient(id) {
+    if (!confirm('确定撤销这个客户端吗？旧 token 将无法访问。')) return;
+    await api(`/api/admin/clients/${encodeURIComponent(id)}`, { method: 'DELETE', headers: headers() });
+    await loadConfig();
+}
+
+async function revokeTempShare(id) {
+    await api(`/api/admin/temp-shares/${encodeURIComponent(id)}`, { method: 'DELETE', headers: headers() });
+    await loadConfig();
+}
+
+async function approvePair(id, permission) {
+    await api(`/api/admin/pairing/requests/${encodeURIComponent(id)}/approve`, { method: 'POST', headers: headers(true), body: JSON.stringify({ permission }) });
+    await loadConfig();
+}
+
+async function denyPair(id) {
+    await api(`/api/admin/pairing/requests/${encodeURIComponent(id)}/deny`, { method: 'POST', headers: headers() });
+    await loadPairRequests();
+}
+
+$('save-token').onclick = async () => {
+    state.token = $('token').value.trim();
+    localStorage.setItem('lan-admin-token', state.token);
+    try { await loadConfig(); status('管理密钥已保存。'); } catch (e) { status(e.message, false); }
+};
+
+$('save-device').onclick = async () => {
+    try {
+        await api('/api/admin/device', { method: 'POST', headers: headers(true), body: JSON.stringify({ serverName: $('server-name').value }) });
+        await loadConfig();
+        status('设备名称已保存。');
+    } catch (e) { status(e.message, false); }
+};
+
+$('add-root').onclick = async () => {
+    try {
+        await api('/api/admin/roots', { method: 'POST', headers: headers(true), body: JSON.stringify({ name: $('root-name').value, path: $('root-path').value, permission: $('root-permission').value }) });
+        $('root-name').value = ''; $('root-path').value = '';
+        await loadConfig();
+        status('共享路径已添加。');
+    } catch (e) { status(e.message, false); }
+};
+
+$('root-select').onchange = () => { state.path = '/'; loadFiles('/').catch(e => status(e.message, false)); };
+$('parent').onclick = () => loadFiles(parentPath(state.path)).catch(e => status(e.message, false));
+$('refresh').onclick = () => loadFiles(state.path).catch(e => status(e.message, false));
+$('upload').onclick = () => $('file-input').click();
+$('file-input').onchange = async () => {
+    const form = new FormData();
+    for (const f of $('file-input').files) form.append('files', f);
+    try {
+        await api(`/api/upload?rootId=${encodeURIComponent(rootId())}&path=${encodeURIComponent(state.path)}`, { method: 'POST', headers: headers(), body: form });
+        $('file-input').value = '';
+        await loadFiles();
+        status('上传完成。');
+    } catch (e) { status(e.message, false); }
+};
+
+$('select-all').onchange = e => {
+    if (e.target.checked) {
+        for (const file of state.files) state.selected.add(`${file.rootId}:${file.path.replace(/^\//, '')}`);
+    } else {
+        state.selected.clear();
+    }
+    renderFiles();
+};
+
+$('zip').onclick = async () => {
+    try {
+        const res = await fetch('/api/download-zip', { method: 'POST', headers: headers(true), body: JSON.stringify({ items: selectedItems() }) });
+        if (!res.ok) throw new Error(await res.text());
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url; a.download = `LanFileServer-${Date.now()}.zip`; a.click();
+        URL.revokeObjectURL(url);
+    } catch (e) { status(e.message, false); }
+};
+
+$('delete').onclick = async () => {
+    if (!confirm(`确定删除选中的 ${state.selected.size} 项吗？`)) return;
+    try {
+        await api('/api/files/delete', { method: 'POST', headers: headers(true), body: JSON.stringify({ items: selectedItems() }) });
+        await loadFiles();
+        status('删除完成。');
+    } catch (e) { status(e.message, false); }
+};
+
+$('temp-share').onclick = async () => {
+    try {
+        const result = await api('/api/admin/temp-shares', { method: 'POST', headers: headers(true), body: JSON.stringify({ name: '临时结果分享', ttlMinutes: 30, items: selectedItems() }) });
+        $('share-result').innerHTML = `<p><a href="${result.url}" target="_blank">${result.url}</a></p><img class="qr" src="${result.qrDataUrl}" alt="临时分享二维码">`;
+        await loadConfig();
+        status('临时分享二维码已生成。');
+    } catch (e) { status(e.message, false); }
+};
+
+$('make-pair').onclick = async () => {
+    try {
+        const r = await api('/api/admin/pairing/start', { method: 'POST', headers: headers() });
+        $('pair-qr').src = r.qrDataUrl;
+        $('pair-qr').hidden = false;
+        $('pair-code').textContent = `配对码：${r.pairCode}，有效至 ${fmtTime(r.expiresAt)}`;
+        status('配对二维码已生成。');
+    } catch (e) { status(e.message, false); }
+};
+
+setInterval(() => loadPairRequests().catch(() => {}), 5000);
+if (state.token) loadConfig().then(() => loadFiles('/').catch(() => {})).catch(e => status(e.message, false));
+</script>
+</body>
+</html>
+""";
+    }
+}

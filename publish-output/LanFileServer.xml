@@ -1,0 +1,377 @@
+<?xml version="1.0"?>
+<doc>
+    <assembly>
+        <name>LanFileServer</name>
+    </assembly>
+    <members>
+        <member name="T:LanFileServer.AppPaths">
+            <summary>
+            Centralizes install, configuration, and executable paths used by the desktop UI and Windows service.
+            </summary>
+        </member>
+        <member name="F:LanFileServer.AppPaths.ServiceName">
+            <summary>The Windows service name registered by the installer.</summary>
+        </member>
+        <member name="F:LanFileServer.AppPaths.DisplayName">
+            <summary>The display name shown in Windows Services.</summary>
+        </member>
+        <member name="F:LanFileServer.AppPaths.DefaultPort">
+            <summary>The default HTTP port used when no saved configuration exists.</summary>
+        </member>
+        <member name="P:LanFileServer.AppPaths.InstallRoot">
+            <summary>The ProgramData folder where installed app data is stored.</summary>
+        </member>
+        <member name="P:LanFileServer.AppPaths.ConfigDirectory">
+            <summary>
+            Gets the directory that stores runtime configuration, honoring LANFILESERVER_CONFIG_DIR when set.
+            </summary>
+        </member>
+        <member name="P:LanFileServer.AppPaths.ConfigPath">
+            <summary>The full path to the persisted JSON configuration file.</summary>
+        </member>
+        <member name="P:LanFileServer.AppPaths.CurrentExePath">
+            <summary>The current executable path used for service registration and relaunching elevated commands.</summary>
+        </member>
+        <member name="T:LanFileServer.DesktopLauncher">
+            <summary>
+            Handles desktop-mode command routing before the process starts the ASP.NET Core backend.
+            </summary>
+        </member>
+        <member name="M:LanFileServer.DesktopLauncher.TryHandle(System.String[])">
+            <summary>
+            Executes desktop commands such as install, uninstall, admin-page launch, or context-menu sharing.
+            </summary>
+            <returns>True when the command was handled and the web backend should not be started.</returns>
+        </member>
+        <member name="T:LanFileServer.DiscoveryBroadcastService">
+            <summary>
+            Periodically broadcasts this server's device metadata on the local network for client discovery.
+            </summary>
+        </member>
+        <member name="F:LanFileServer.DiscoveryBroadcastService.BroadcastPort">
+            <summary>The UDP port used for LAN discovery broadcasts.</summary>
+        </member>
+        <member name="M:LanFileServer.DiscoveryBroadcastService.#ctor(LanFileServer.ServerStore,Microsoft.Extensions.Logging.ILogger{LanFileServer.DiscoveryBroadcastService})">
+            <summary>Creates the background discovery broadcaster.</summary>
+        </member>
+        <member name="T:LanFileServer.NetworkHelpers">
+            <summary>
+            Provides network helpers used by discovery, pairing payloads, and generated local URLs.
+            </summary>
+        </member>
+        <member name="M:LanFileServer.NetworkHelpers.GetLocalIPv4">
+            <summary>Returns the best available local IPv4 address, falling back to loopback when unavailable.</summary>
+        </member>
+        <member name="T:LanFileServer.FileAccessHelpers">
+            <summary>
+            File-system helpers for safe path resolution, metadata projection, streaming, and zip creation.
+            </summary>
+        </member>
+        <member name="M:LanFileServer.FileAccessHelpers.FileResult(System.String,System.Boolean)">
+            <summary>Creates a file result with content-type detection and range support.</summary>
+        </member>
+        <member name="M:LanFileServer.FileAccessHelpers.SafePath(System.String,System.String)">
+            <summary>
+            Resolves a user-provided relative path under a root folder and rejects directory traversal.
+            </summary>
+        </member>
+        <member name="M:LanFileServer.FileAccessHelpers.NormalizeRelativePath(System.String)">
+            <summary>Normalizes a browser/API path into a slash-based relative path without a leading slash.</summary>
+        </member>
+        <member name="M:LanFileServer.FileAccessHelpers.ToVirtualPath(System.String,System.String)">
+            <summary>Converts a physical path under a shared root into the virtual API path used by clients.</summary>
+        </member>
+        <member name="M:LanFileServer.FileAccessHelpers.ToFileItem(LanFileServer.SharedRoot,System.String)">
+            <summary>Projects a physical file or folder into API metadata.</summary>
+        </member>
+        <member name="M:LanFileServer.FileAccessHelpers.NormalizeSelections(System.Collections.Generic.List{LanFileServer.FileSelection})">
+            <summary>Normalizes selected files/folders and removes duplicates before batch operations.</summary>
+        </member>
+        <member name="M:LanFileServer.FileAccessHelpers.AddToZip(System.IO.Compression.ZipArchive,LanFileServer.SharedRoot,System.String,System.Collections.Generic.HashSet{System.String})">
+            <summary>Adds a shared-root file or folder to a zip archive.</summary>
+        </member>
+        <member name="M:LanFileServer.FileAccessHelpers.AddDirectPathToZip(System.IO.Compression.ZipArchive,System.String,System.Collections.Generic.HashSet{System.String},System.String)">
+            <summary>Adds an arbitrary physical file or folder to a temporary-share zip archive.</summary>
+        </member>
+        <member name="T:LanFileServer.HtmlPages">
+            <summary>
+            Generates the small HTML pages served directly by the local backend.
+            </summary>
+        </member>
+        <member name="M:LanFileServer.HtmlPages.Home">
+            <summary>Returns the public landing page shown at the service root.</summary>
+        </member>
+        <member name="M:LanFileServer.HtmlPages.TempShare(LanFileServer.TempShare)">
+            <summary>Returns the browser page for a temporary share link.</summary>
+        </member>
+        <member name="M:LanFileServer.HtmlPages.Admin">
+            <summary>Returns the local admin page used by non-technical operators.</summary>
+        </member>
+        <member name="T:LanFileServer.LanFileServerEndpoints">
+            <summary>
+            Registers all HTTP endpoints exposed by the LAN file server backend.
+            </summary>
+        </member>
+        <member name="F:LanFileServer.LanFileServerEndpoints.CorsPolicyName">
+            <summary>The single CORS policy used by the local LAN backend.</summary>
+        </member>
+        <member name="M:LanFileServer.LanFileServerEndpoints.MapLanFileServerEndpoints(Microsoft.AspNetCore.Builder.WebApplication)">
+            <summary>Maps the service home page, admin page, API endpoints, pairing flow, and temp-share routes.</summary>
+        </member>
+        <member name="T:LanFileServer.LanFileServerStartup">
+            <summary>
+            Configures host services, Windows service integration, CORS, and Kestrel for the LAN file server.
+            </summary>
+        </member>
+        <member name="M:LanFileServer.LanFileServerStartup.ConfigureLanFileServer(Microsoft.AspNetCore.Builder.WebApplicationBuilder,LanFileServer.ServerStore)">
+            <summary>
+            Adds all services and host settings required by the LanFileServer backend.
+            </summary>
+        </member>
+        <member name="M:LanFileServer.LanFileServerStartup.LogStartupInfo(Microsoft.AspNetCore.Builder.WebApplication,LanFileServer.ServerStore)">
+            <summary>
+            Writes startup details that help local users find the configuration file and admin page.
+            </summary>
+        </member>
+        <member name="T:LanFileServer.Permissions">
+            <summary>
+            Permission constants and normalization helpers for shared roots and authorized clients.
+            </summary>
+        </member>
+        <member name="M:LanFileServer.Permissions.CanRead(System.String)">
+            <summary>Returns true when the permission grants read access.</summary>
+        </member>
+        <member name="M:LanFileServer.Permissions.CanWrite(System.String)">
+            <summary>Returns true when the permission grants write access.</summary>
+        </member>
+        <member name="M:LanFileServer.Permissions.Normalize(System.String)">
+            <summary>Normalizes a raw permission string into one of the supported permission constants.</summary>
+        </member>
+        <member name="T:LanFileServer.ServerConfig">
+            <summary>Root JSON configuration persisted for the local service.</summary>
+        </member>
+        <member name="T:LanFileServer.SharedRoot">
+            <summary>A configured physical folder that can be exposed to authorized clients.</summary>
+        </member>
+        <member name="T:LanFileServer.AuthorizedClient">
+            <summary>A paired client device with its stored token hash and permission level.</summary>
+        </member>
+        <member name="T:LanFileServer.PairTicket">
+            <summary>A short-lived pairing ticket shown as a QR/pairing code on the server side.</summary>
+        </member>
+        <member name="T:LanFileServer.PendingPairRequest">
+            <summary>A client request waiting for the server user to approve or deny pairing.</summary>
+        </member>
+        <member name="T:LanFileServer.PairStatuses">
+            <summary>String constants for the lifecycle of a pairing request.</summary>
+        </member>
+        <member name="T:LanFileServer.TempShare">
+            <summary>A temporary share link that can expose selected files or folders until expiry or revocation.</summary>
+        </member>
+        <member name="T:LanFileServer.FileSelection">
+            <summary>A selected file or folder inside a shared root, or a direct physical path for context-menu sharing.</summary>
+        </member>
+        <member name="T:LanFileServer.AccessLogEntry">
+            <summary>A compact audit entry for file access, pairing, and administrative changes.</summary>
+        </member>
+        <member name="T:LanFileServer.AuthContext">
+            <summary>Authentication result attached to an incoming HTTP request.</summary>
+        </member>
+        <member name="T:LanFileServer.FileItem">
+            <summary>Metadata returned to clients when listing a shared directory.</summary>
+        </member>
+        <member name="T:LanFileServer.DeviceUpdateRequest">
+            <summary>Request body for updating the advertised server/device name.</summary>
+        </member>
+        <member name="T:LanFileServer.AddRootRequest">
+            <summary>Request body for adding a shared root from the admin UI.</summary>
+        </member>
+        <member name="T:LanFileServer.UpdateRootRequest">
+            <summary>Request body for editing an existing shared root.</summary>
+        </member>
+        <member name="T:LanFileServer.BatchFileRequest">
+            <summary>Request body for batch file operations such as delete and download as zip.</summary>
+        </member>
+        <member name="T:LanFileServer.PairRequest">
+            <summary>Request body submitted by a client that is trying to pair with the server.</summary>
+        </member>
+        <member name="T:LanFileServer.PairDecisionRequest">
+            <summary>Request body used by the admin UI when approving a pending pairing request.</summary>
+        </member>
+        <member name="T:LanFileServer.ClientPermissionRequest">
+            <summary>Request body for updating a paired client's permission or enabled state.</summary>
+        </member>
+        <member name="T:LanFileServer.TempShareCreateRequest">
+            <summary>Request body for creating a temporary share from selected shared-root items.</summary>
+        </member>
+        <member name="T:LanFileServer.TempSharePathRequest">
+            <summary>Request body for creating a temporary share from an arbitrary Explorer right-click path.</summary>
+        </member>
+        <member name="T:LanFileServer.QrCodeHelpers">
+            <summary>
+            Creates QR code images used for device pairing and temporary download links.
+            </summary>
+        </member>
+        <member name="M:LanFileServer.QrCodeHelpers.ToDataUrl(System.String)">
+            <summary>Encodes a text payload as a PNG data URL suitable for browser or WinForms display.</summary>
+        </member>
+        <member name="T:LanFileServer.SecurityHelpers">
+            <summary>
+            Provides cryptographic identifiers, pairing codes, token hashes, and bearer-token extraction helpers.
+            </summary>
+        </member>
+        <member name="M:LanFileServer.SecurityHelpers.NewId(System.String,System.Int32)">
+            <summary>Creates a random hexadecimal identifier with a stable human-readable prefix.</summary>
+        </member>
+        <member name="M:LanFileServer.SecurityHelpers.NewToken(System.Int32)">
+            <summary>Creates a URL-safe random token suitable for admin and client authorization.</summary>
+        </member>
+        <member name="M:LanFileServer.SecurityHelpers.NewPairCode">
+            <summary>Creates a six-digit pairing code for short-lived QR/device pairing flows.</summary>
+        </member>
+        <member name="M:LanFileServer.SecurityHelpers.Sha256(System.String)">
+            <summary>Computes the lowercase SHA-256 hash used for stored client token hashes and fingerprints.</summary>
+        </member>
+        <member name="M:LanFileServer.SecurityHelpers.ExtractBearerToken(Microsoft.AspNetCore.Http.HttpRequest)">
+            <summary>Reads a bearer token from an HTTP Authorization header, returning an empty string when absent.</summary>
+        </member>
+        <member name="T:LanFileServer.ServerStore">
+            <summary>
+            Thread-safe store for device configuration, client authorization, pairing state, temp shares, and access logs.
+            </summary>
+        </member>
+        <member name="M:LanFileServer.ServerStore.#ctor(System.String)">
+            <summary>Loads existing configuration or creates a new local server configuration.</summary>
+        </member>
+        <member name="P:LanFileServer.ServerStore.ConfigPath">
+            <summary>The JSON configuration path currently used by the service.</summary>
+        </member>
+        <member name="M:LanFileServer.ServerStore.Snapshot">
+            <summary>Returns a deep copy of the current configuration for read-only use by handlers.</summary>
+        </member>
+        <member name="P:LanFileServer.ServerStore.AdminToken">
+            <summary>The admin bearer token used by the local management UI.</summary>
+        </member>
+        <member name="P:LanFileServer.ServerStore.Port">
+            <summary>The HTTP port loaded from configuration.</summary>
+        </member>
+        <member name="M:LanFileServer.ServerStore.Authenticate(Microsoft.AspNetCore.Http.HttpRequest)">
+            <summary>Authenticates an HTTP request against the admin token or paired client token hashes.</summary>
+        </member>
+        <member name="M:LanFileServer.ServerStore.FindRoot(System.String)">
+            <summary>Finds a shared root by id.</summary>
+        </member>
+        <member name="M:LanFileServer.ServerStore.FirstRoot">
+            <summary>Returns the first configured shared root, used when clients omit rootId.</summary>
+        </member>
+        <member name="M:LanFileServer.ServerStore.UpdateDevice(LanFileServer.DeviceUpdateRequest)">
+            <summary>Updates device metadata such as the advertised server name.</summary>
+        </member>
+        <member name="M:LanFileServer.ServerStore.AddRoot(LanFileServer.AddRootRequest)">
+            <summary>Adds a new shared root, creating the directory when needed.</summary>
+        </member>
+        <member name="M:LanFileServer.ServerStore.UpdateRoot(System.String,LanFileServer.UpdateRootRequest)">
+            <summary>Updates a shared root's name, physical path, or permission.</summary>
+        </member>
+        <member name="M:LanFileServer.ServerStore.RemoveRoot(System.String)">
+            <summary>Removes a shared root by id.</summary>
+        </member>
+        <member name="M:LanFileServer.ServerStore.CreatePairTicket(System.TimeSpan)">
+            <summary>Creates a short-lived pairing ticket and code for QR-based device pairing.</summary>
+        </member>
+        <member name="M:LanFileServer.ServerStore.CreatePairRequest(LanFileServer.PairRequest)">
+            <summary>Creates a pending pairing request after validating the submitted pair code.</summary>
+        </member>
+        <member name="M:LanFileServer.ServerStore.PairRequests">
+            <summary>Returns pending and recently handled pairing requests sorted newest first.</summary>
+        </member>
+        <member name="M:LanFileServer.ServerStore.PairStatus(System.String)">
+            <summary>Returns the current status of a pairing request.</summary>
+        </member>
+        <member name="M:LanFileServer.ServerStore.ApprovePairRequest(System.String,System.String)">
+            <summary>Approves a pending pairing request and issues a new client token.</summary>
+        </member>
+        <member name="M:LanFileServer.ServerStore.DenyPairRequest(System.String)">
+            <summary>Marks a pending pairing request as denied.</summary>
+        </member>
+        <member name="M:LanFileServer.ServerStore.Clients">
+            <summary>Returns paired clients sorted newest first.</summary>
+        </member>
+        <member name="M:LanFileServer.ServerStore.UpdateClient(System.String,LanFileServer.ClientPermissionRequest)">
+            <summary>Updates an authorized client's permission or enabled state.</summary>
+        </member>
+        <member name="M:LanFileServer.ServerStore.RemoveClient(System.String)">
+            <summary>Removes a paired client's authorization.</summary>
+        </member>
+        <member name="M:LanFileServer.ServerStore.CreateTempShare(LanFileServer.TempShareCreateRequest)">
+            <summary>Creates a temporary share from selected files or folders inside configured shared roots.</summary>
+        </member>
+        <member name="M:LanFileServer.ServerStore.CreateTempShareForPath(System.String,System.String,System.Nullable{System.Int32})">
+            <summary>Creates a temporary share for an arbitrary Explorer right-click path.</summary>
+        </member>
+        <member name="M:LanFileServer.ServerStore.CreateTempShareForPaths(System.Collections.Generic.IEnumerable{System.String},System.String,System.Nullable{System.Int32})">
+            <summary>Creates a temporary share for one or more arbitrary Explorer right-click paths.</summary>
+        </member>
+        <member name="M:LanFileServer.ServerStore.TempShares">
+            <summary>Returns temporary shares sorted newest first.</summary>
+        </member>
+        <member name="M:LanFileServer.ServerStore.GetTempShare(System.String,System.String)">
+            <summary>Returns a live temporary share only when id, key, expiry, and revocation status are valid.</summary>
+        </member>
+        <member name="M:LanFileServer.ServerStore.RevokeTempShare(System.String)">
+            <summary>Revokes a temporary share so its link can no longer be used.</summary>
+        </member>
+        <member name="M:LanFileServer.ServerStore.IncrementTempShareDownload(System.String)">
+            <summary>Increments the download counter for a temporary share.</summary>
+        </member>
+        <member name="M:LanFileServer.ServerStore.AddLog(Microsoft.AspNetCore.Http.HttpRequest,LanFileServer.AuthContext,System.String,System.String,System.String)">
+            <summary>Adds a bounded audit log entry for user-visible or security-relevant operations.</summary>
+        </member>
+        <member name="T:LanFileServer.WindowsIntegration">
+            <summary>
+            Handles Windows-specific service registration, elevation, startup, and Explorer context-menu integration.
+            </summary>
+        </member>
+        <member name="P:LanFileServer.WindowsIntegration.IsWindows">
+            <summary>Indicates whether the current runtime is Windows.</summary>
+        </member>
+        <member name="M:LanFileServer.WindowsIntegration.IsAdministrator">
+            <summary>Returns true when the current process is running with administrator privileges.</summary>
+        </member>
+        <member name="M:LanFileServer.WindowsIntegration.RelaunchElevated(System.String[])">
+            <summary>Relaunches the current executable through UAC with the supplied command-line arguments.</summary>
+        </member>
+        <member name="M:LanFileServer.WindowsIntegration.InstallServiceAndContextMenu">
+            <summary>Installs or updates the Windows service and registers the Explorer right-click share menu.</summary>
+        </member>
+        <member name="M:LanFileServer.WindowsIntegration.UninstallServiceAndContextMenu">
+            <summary>Stops and removes the Windows service and unregisters Explorer right-click menu entries.</summary>
+        </member>
+        <member name="M:LanFileServer.WindowsIntegration.IsServiceInstalled">
+            <summary>Checks whether the LanFileServer Windows service is registered.</summary>
+        </member>
+        <member name="M:LanFileServer.WindowsIntegration.StartService">
+            <summary>Attempts to start the registered LanFileServer Windows service.</summary>
+        </member>
+        <member name="T:Program">
+            <summary>
+            Auto-generated public partial Program class for top-level statement apps.
+            </summary>
+        </member>
+        <member name="T:ApplicationConfiguration">
+            <summary>
+             Bootstrap the application configuration.
+            </summary>
+        </member>
+        <member name="M:ApplicationConfiguration.Initialize">
+            <summary>
+             Bootstrap the application as follows:
+             <code>
+             global::System.Windows.Forms.Application.EnableVisualStyles();
+             global::System.Windows.Forms.Application.SetCompatibleTextRenderingDefault(false);
+             global::System.Windows.Forms.Application.SetHighDpiMode(HighDpiMode.SystemAware);
+            </code>
+            </summary>
+        </member>
+    </members>
+</doc>

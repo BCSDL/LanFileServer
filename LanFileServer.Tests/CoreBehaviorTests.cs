@@ -1,0 +1,170 @@
+using System.IO.Compression;
+
+namespace LanFileServer.Tests;
+
+public sealed class CoreBehaviorTests
+{
+    [Theory]
+    [InlineData(null, Permissions.ReadOnly)]
+    [InlineData("", Permissions.ReadOnly)]
+    [InlineData("readonly", Permissions.ReadOnly)]
+    [InlineData("READWRITE", Permissions.ReadWrite)]
+    [InlineData(" admin ", Permissions.Admin)]
+    [InlineData("unexpected", Permissions.ReadOnly)]
+    public void NormalizePermission_ReturnsSupportedPermission(string? raw, string expected)
+    {
+        Assert.Equal(expected, Permissions.Normalize(raw));
+    }
+
+    [Theory]
+    [InlineData(Permissions.ReadOnly, true, false)]
+    [InlineData(Permissions.ReadWrite, true, true)]
+    [InlineData(Permissions.Admin, true, true)]
+    [InlineData("bad", false, false)]
+    public void PermissionChecks_MatchExpectedAccess(string permission, bool canRead, bool canWrite)
+    {
+        Assert.Equal(canRead, Permissions.CanRead(permission));
+        Assert.Equal(canWrite, Permissions.CanWrite(permission));
+    }
+
+    [Fact]
+    public void SecurityHelpers_CreateUrlSafeTokensAndStableHashes()
+    {
+        string token = SecurityHelpers.NewToken();
+        string hash = SecurityHelpers.Sha256("abc");
+
+        Assert.NotEmpty(token);
+        Assert.DoesNotContain("+", token);
+        Assert.DoesNotContain("/", token);
+        Assert.DoesNotContain("=", token);
+        Assert.Equal("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", hash);
+    }
+
+    [Fact]
+    public void FileAccessHelpers_SafePathBlocksTraversalOutsideRoot()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+
+        try
+        {
+            Directory.CreateDirectory(root);
+
+            string insidePath = FileAccessHelpers.SafePath(root, "reports/result.txt");
+
+            Assert.StartsWith(Path.GetFullPath(root), insidePath, StringComparison.OrdinalIgnoreCase);
+            Assert.Throws<UnauthorizedAccessException>(() => FileAccessHelpers.SafePath(root, "../secret.txt"));
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+            {
+                Directory.Delete(root, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void FileAccessHelpers_AddDirectPathToZipKeepsDuplicateFileNamesDistinct()
+    {
+        string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+
+        try
+        {
+            string firstDirectory = Path.Combine(tempDirectory, "first");
+            string secondDirectory = Path.Combine(tempDirectory, "second");
+            Directory.CreateDirectory(firstDirectory);
+            Directory.CreateDirectory(secondDirectory);
+            string firstFile = Path.Combine(firstDirectory, "result.txt");
+            string secondFile = Path.Combine(secondDirectory, "result.txt");
+            File.WriteAllText(firstFile, "first");
+            File.WriteAllText(secondFile, "second");
+
+            using var memoryStream = new MemoryStream();
+            var added = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using (var archive = new ZipArchive(memoryStream, ZipArchiveMode.Create, leaveOpen: true))
+            {
+                FileAccessHelpers.AddDirectPathToZip(archive, firstFile, added, "01-result.txt");
+                FileAccessHelpers.AddDirectPathToZip(archive, secondFile, added, "02-result.txt");
+            }
+
+            memoryStream.Position = 0;
+            using var readArchive = new ZipArchive(memoryStream, ZipArchiveMode.Read);
+
+            Assert.Contains(readArchive.Entries, entry => entry.FullName == "01-result.txt");
+            Assert.Contains(readArchive.Entries, entry => entry.FullName == "02-result.txt");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDirectory))
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void ServerStore_CreatesOneDirectTempShareForMultiplePaths()
+    {
+        string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+        string configDirectory = Path.Combine(tempDirectory, "config");
+        string dataDirectory = Path.Combine(tempDirectory, "data");
+        string? previousOverride = Environment.GetEnvironmentVariable("LANFILESERVER_CONFIG_DIR");
+
+        try
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", configDirectory);
+            Directory.CreateDirectory(dataDirectory);
+            string firstFile = Path.Combine(dataDirectory, "a.txt");
+            string secondFile = Path.Combine(dataDirectory, "b.txt");
+            File.WriteAllText(firstFile, "a");
+            File.WriteAllText(secondFile, "b");
+
+            var store = new ServerStore(AppContext.BaseDirectory);
+            TempShare share = store.CreateTempShareForPaths(new[] { firstFile, secondFile }, null, 30);
+
+            Assert.Equal(2, share.Items.Count);
+            Assert.Equal("临时分享 2 个项目", share.Name);
+            Assert.All(share.Items, item => Assert.Equal("direct", item.RootId));
+            Assert.All(share.Items, item => Assert.False(string.IsNullOrWhiteSpace(item.PhysicalPath)));
+            Assert.Equal(2, share.Items.Select(item => item.Path).Distinct(StringComparer.OrdinalIgnoreCase).Count());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", previousOverride);
+
+            if (Directory.Exists(tempDirectory))
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void ServerStore_CreatesInitialConfigInOverrideDirectory()
+    {
+        string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+        string? previousOverride = Environment.GetEnvironmentVariable("LANFILESERVER_CONFIG_DIR");
+
+        try
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", tempDirectory);
+
+            var store = new ServerStore(AppContext.BaseDirectory);
+            var snapshot = store.Snapshot();
+
+            Assert.True(File.Exists(Path.Combine(tempDirectory, "lanfileserver.config.json")));
+            Assert.Equal(AppPaths.DefaultPort, snapshot.Port);
+            Assert.StartsWith("server-", snapshot.ServerId, StringComparison.Ordinal);
+            Assert.NotEmpty(snapshot.AdminToken);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", previousOverride);
+
+            if (Directory.Exists(tempDirectory))
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+        }
+    }
+}
