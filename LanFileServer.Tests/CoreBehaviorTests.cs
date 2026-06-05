@@ -179,6 +179,85 @@ public sealed class CoreBehaviorTests
     }
 
     [Fact]
+    public void ServerStore_AddRootRejectsDriveRoot()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+        string? previousOverride = Environment.GetEnvironmentVariable("LANFILESERVER_CONFIG_DIR");
+
+        try
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", tempDirectory);
+            string driveRoot = Path.GetPathRoot(tempDirectory) ?? "C:\\";
+            var store = new ServerStore(AppContext.BaseDirectory);
+
+            Assert.Throws<InvalidOperationException>(() => store.AddRoot(new AddRootRequest
+            {
+                Name = "drive",
+                Path = driveRoot,
+                Permission = Permissions.ReadWrite
+            }));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", previousOverride);
+
+            if (Directory.Exists(tempDirectory))
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void ServerStore_CreateTempShareRejectsRemovedRootSelection()
+    {
+        string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+        string configDirectory = Path.Combine(tempDirectory, "config");
+        string dataDirectory = Path.Combine(tempDirectory, "data");
+        string? previousOverride = Environment.GetEnvironmentVariable("LANFILESERVER_CONFIG_DIR");
+
+        try
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", configDirectory);
+            Directory.CreateDirectory(dataDirectory);
+            File.WriteAllText(Path.Combine(dataDirectory, "result.txt"), "result");
+
+            var store = new ServerStore(AppContext.BaseDirectory);
+            SharedRoot root = store.AddRoot(new AddRootRequest
+            {
+                Name = "data",
+                Path = dataDirectory,
+                Permission = Permissions.ReadWrite
+            });
+
+            Assert.True(store.RemoveRoot(root.Id));
+
+            Assert.Throws<InvalidOperationException>(() => store.CreateTempShare(new TempShareCreateRequest
+            {
+                Name = "stale",
+                Items = new List<FileSelection>
+                {
+                    new() { RootId = root.Id, Path = "/result.txt" }
+                }
+            }));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", previousOverride);
+
+            if (Directory.Exists(tempDirectory))
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
     public void ServerStore_CreatesInitialConfigInOverrideDirectory()
     {
         string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));

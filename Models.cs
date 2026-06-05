@@ -109,6 +109,8 @@ public sealed class TempShare
     public string Name { get; set; } = "";
     public string Key { get; set; } = "";
     public List<FileSelection> Items { get; set; } = new();
+    public string CreatorId { get; set; } = "";
+    public string CreatorName { get; set; } = "";
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public DateTime ExpiresAt { get; set; } = DateTime.UtcNow.AddMinutes(30);
     public int DownloadCount { get; set; }
@@ -126,6 +128,7 @@ public sealed class FileSelection
 /// <summary>A compact audit entry for file access, pairing, and administrative changes.</summary>
 public sealed class AccessLogEntry
 {
+    public string LogId { get; set; } = "";
     public DateTime Time { get; set; } = DateTime.UtcNow;
     public string ActorId { get; set; } = "";
     public string ActorName { get; set; } = "";
@@ -222,4 +225,14 @@ public sealed class TempSharePathRequest
     public List<string> Paths { get; set; } = new();
     public string? Name { get; set; }
     public int? TtlMinutes { get; set; }
+}
+
+/// <summary>Generic paged result used by admin list APIs.</summary>
+public sealed class PagedResult<T>
+{
+    public List<T> Items { get; set; } = new();
+    public int Page { get; set; } = 1;
+    public int PageSize { get; set; } = 20;
+    public int Total { get; set; }
+    public int TotalPages { get; set; }
 }

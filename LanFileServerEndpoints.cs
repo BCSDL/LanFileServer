@@ -194,6 +194,51 @@ public static class LanFileServerEndpoints
                 : Results.Unauthorized();
         });
 
+        app.MapGet("/api/admin/logs/search", (
+            HttpRequest request,
+            int? page,
+            int? pageSize,
+            string? client,
+            string? from,
+            string? to,
+            string? id,
+            string? path) =>
+        {
+            var auth = store.Authenticate(request);
+            if (!auth.IsAdmin)
+            {
+                return Results.Unauthorized();
+            }
+
+            var logs = store.Snapshot().AccessLogs.AsEnumerable();
+            logs = FilterTimeRange(logs, from, to, log => log.Time);
+            if (!string.IsNullOrWhiteSpace(client))
+            {
+                logs = logs.Where(log =>
+                    Contains(log.ActorId, client) ||
+                    Contains(log.ActorName, client) ||
+                    Contains(log.RemoteIp, client));
+            }
+
+            if (!string.IsNullOrWhiteSpace(id))
+            {
+                logs = logs.Where(log =>
+                    Contains(log.LogId, id) ||
+                    Contains(log.ActorId, id) ||
+                    Contains(log.Target, id));
+            }
+
+            if (!string.IsNullOrWhiteSpace(path))
+            {
+                logs = logs.Where(log => Contains(log.Target, path));
+            }
+
+            return Results.Ok(ToPagedResult(
+                logs.OrderByDescending(x => x.Time),
+                page,
+                pageSize));
+        });
+
         app.MapGet("/api/admin/startup-command", (HttpRequest request) =>
         {
             var auth = store.Authenticate(request);
@@ -213,7 +258,15 @@ public static class LanFileServerEndpoints
 
     private static void MapFileEndpoints(WebApplication app, ServerStore store)
     {
-        app.MapGet("/api/files", (HttpRequest request, string? rootId, string? path) =>
+        app.MapGet("/api/files", (
+            HttpRequest request,
+            string? rootId,
+            string? path,
+            bool? paged,
+            int? page,
+            int? pageSize,
+            string? sort,
+            string? direction) =>
         {
             var auth = store.Authenticate(request);
             if (!CanRead(auth))
@@ -225,17 +278,24 @@ public static class LanFileServerEndpoints
             {
                 var roots = store.Snapshot().SharedRoots
                     .Select(ToSharedRootFileItem)
-                    .OrderBy(x => x.Name, StringComparer.CurrentCultureIgnoreCase)
                     .ToList();
 
                 store.AddLog(request, auth, "list-roots", "/", "ok");
-                return Results.Ok(roots);
+                var sortedRoots = SortFileItems(roots, sort, direction);
+                return paged == true
+                    ? Results.Ok(ToPagedResult(sortedRoots, page, pageSize))
+                    : Results.Ok(sortedRoots);
             }
 
             var root = ResolveRoot(store, rootId);
             if (root == null)
             {
                 return Results.BadRequest("请先在管理页面添加共享路径");
+            }
+
+            if (!EnsureRootAllowed(root, out string rootMessage))
+            {
+                return Results.BadRequest(rootMessage);
             }
 
             string fullPath = FileAccessHelpers.SafePath(root.PhysicalPath, path);
@@ -246,12 +306,13 @@ public static class LanFileServerEndpoints
 
             var items = Directory.GetFileSystemEntries(fullPath)
                 .Select(p => FileAccessHelpers.ToFileItem(root, p))
-                .OrderByDescending(x => x.Type == "folder")
-                .ThenBy(x => x.Name, StringComparer.CurrentCultureIgnoreCase)
                 .ToList();
 
             store.AddLog(request, auth, "list", $"{root.Id}:{path ?? "/"}", "ok");
-            return Results.Ok(items);
+            var sortedItems = SortFileItems(items, sort, direction);
+            return paged == true
+                ? Results.Ok(ToPagedResult(sortedItems, page, pageSize))
+                : Results.Ok(sortedItems);
         });
 
         app.MapGet("/api/download", (HttpRequest request, string? rootId, string? path) =>
@@ -266,6 +327,11 @@ public static class LanFileServerEndpoints
             if (root == null)
             {
                 return Results.BadRequest("共享路径不存在");
+            }
+
+            if (!EnsureRootAllowed(root, out string rootMessage))
+            {
+                return Results.BadRequest(rootMessage);
             }
 
             string fullPath = FileAccessHelpers.SafePath(root.PhysicalPath, path);
@@ -292,6 +358,11 @@ public static class LanFileServerEndpoints
                 return Results.BadRequest("共享路径不存在");
             }
 
+            if (!EnsureRootAllowed(root, out string rootMessage))
+            {
+                return Results.BadRequest(rootMessage);
+            }
+
             string fullPath = FileAccessHelpers.SafePath(root.PhysicalPath, path);
             if (!File.Exists(fullPath))
             {
@@ -310,6 +381,11 @@ public static class LanFileServerEndpoints
             if (root == null)
             {
                 return Results.BadRequest("共享路径不存在");
+            }
+
+            if (!EnsureRootAllowed(root, out string rootMessage))
+            {
+                return Results.BadRequest(rootMessage);
             }
 
             if (!CanWrite(auth, root))
@@ -339,8 +415,9 @@ public static class LanFileServerEndpoints
                     continue;
                 }
 
-                string safeName = Path.GetFileName(file.FileName);
-                string savePath = Path.Combine(targetFolder, safeName);
+                string safeName = SafeUploadRelativePath(file.FileName);
+                string savePath = FileAccessHelpers.SafePath(targetFolder, safeName);
+                Directory.CreateDirectory(Path.GetDirectoryName(savePath) ?? targetFolder);
                 await using var stream = new FileStream(savePath, FileMode.Create, FileAccess.Write, FileShare.None);
                 await file.CopyToAsync(stream);
                 saved.Add(safeName);
@@ -365,9 +442,19 @@ public static class LanFileServerEndpoints
             foreach (var item in items)
             {
                 var root = ResolveRoot(store, item.RootId);
-                if (root == null || !CanWrite(auth, root))
+                if (root == null)
+                {
+                    return Results.BadRequest("共享路径已不存在，请刷新后重试");
+                }
+
+                if (!CanWrite(auth, root))
                 {
                     return Results.Unauthorized();
+                }
+
+                if (!EnsureRootAllowed(root, out string rootMessage))
+                {
+                    return Results.BadRequest(rootMessage);
                 }
 
                 string fullPath = FileAccessHelpers.SafePath(root.PhysicalPath, item.Path);
@@ -415,7 +502,14 @@ public static class LanFileServerEndpoints
                     var root = ResolveRoot(store, item.RootId);
                     if (root == null)
                     {
-                        continue;
+                        memoryStream.Dispose();
+                        return Results.BadRequest("共享路径已不存在，请刷新后重试");
+                    }
+
+                    if (!EnsureRootAllowed(root, out string rootMessage))
+                    {
+                        memoryStream.Dispose();
+                        return Results.BadRequest(rootMessage);
                     }
 
                     string fullPath = FileAccessHelpers.SafePath(root.PhysicalPath, item.Path);
@@ -565,6 +659,62 @@ public static class LanFileServerEndpoints
 
     private static void MapTempShareEndpoints(WebApplication app, ServerStore store)
     {
+        app.MapGet("/api/admin/temp-shares", (
+            HttpRequest request,
+            int? page,
+            int? pageSize,
+            string? client,
+            string? from,
+            string? to,
+            string? id,
+            string? path) =>
+        {
+            var auth = store.Authenticate(request);
+            if (!auth.IsAdmin)
+            {
+                return Results.Unauthorized();
+            }
+
+            string baseUrl = LocalBaseUrl(store.Port);
+            var shares = store.TempShares().AsEnumerable();
+            shares = FilterTimeRange(shares, from, to, share => share.CreatedAt);
+            if (!string.IsNullOrWhiteSpace(client))
+            {
+                shares = shares.Where(share =>
+                    Contains(share.CreatorId, client) ||
+                    Contains(share.CreatorName, client));
+            }
+
+            if (!string.IsNullOrWhiteSpace(id))
+            {
+                shares = shares.Where(share => Contains(share.Id, id) || Contains(share.Name, id));
+            }
+
+            if (!string.IsNullOrWhiteSpace(path))
+            {
+                shares = shares.Where(share => Contains(TempSharePathText(share), path));
+            }
+
+            var projected = shares
+                .OrderByDescending(x => x.CreatedAt)
+                .Select(share => new
+                {
+                    share.Id,
+                    share.Name,
+                    share.Items,
+                    share.CreatorId,
+                    share.CreatorName,
+                    share.CreatedAt,
+                    share.ExpiresAt,
+                    share.DownloadCount,
+                    share.Revoked,
+                    url = TempShareUrl(baseUrl, share),
+                    pathText = TempSharePathText(share)
+                });
+
+            return Results.Ok(ToPagedResult(projected, page, pageSize));
+        });
+
         app.MapPost("/api/admin/temp-shares", (HttpRequest request, TempShareCreateRequest create) =>
         {
             var auth = store.Authenticate(request);
@@ -575,7 +725,7 @@ public static class LanFileServerEndpoints
 
             try
             {
-                var share = store.CreateTempShare(create);
+                var share = store.CreateTempShare(create, auth);
                 string url = TempShareUrl(LocalBaseUrl(store.Port), share);
                 return Results.Ok(new
                 {
@@ -620,7 +770,7 @@ public static class LanFileServerEndpoints
 
             try
             {
-                var share = store.CreateTempShareForPaths(paths, create.Name, create.TtlMinutes);
+                var share = store.CreateTempShareForPaths(paths, create.Name, create.TtlMinutes, auth);
                 string url = TempShareUrl(LocalBaseUrl(store.Port), share);
                 return Results.Ok(new
                 {
@@ -724,6 +874,11 @@ public static class LanFileServerEndpoints
                     return Results.NotFound("共享路径不存在");
                 }
 
+                if (!EnsureRootAllowed(root, out string rootMessage))
+                {
+                    return Results.BadRequest(rootMessage);
+                }
+
                 fullPath = FileAccessHelpers.SafePath(root.PhysicalPath, path);
             }
 
@@ -797,6 +952,116 @@ public static class LanFileServerEndpoints
         return $"{baseUrl}/share/{Uri.EscapeDataString(share.Id)}?key={Uri.EscapeDataString(share.Key)}";
     }
 
+    private static PagedResult<T> ToPagedResult<T>(IEnumerable<T> source, int? page, int? pageSize)
+    {
+        int normalizedPage = Math.Max(page ?? 1, 1);
+        int normalizedPageSize = Math.Clamp(pageSize ?? 20, 5, 200);
+        var items = source.ToList();
+        int total = items.Count;
+
+        return new PagedResult<T>
+        {
+            Items = items
+                .Skip((normalizedPage - 1) * normalizedPageSize)
+                .Take(normalizedPageSize)
+                .ToList(),
+            Page = normalizedPage,
+            PageSize = normalizedPageSize,
+            Total = total,
+            TotalPages = total == 0 ? 1 : (int)Math.Ceiling(total / (double)normalizedPageSize)
+        };
+    }
+
+    private static IEnumerable<T> FilterTimeRange<T>(
+        IEnumerable<T> source,
+        string? from,
+        string? to,
+        Func<T, DateTime> timeSelector)
+    {
+        DateTime? fromUtc = ParseQueryTime(from);
+        DateTime? toUtc = ParseQueryTime(to);
+        if (fromUtc.HasValue)
+        {
+            source = source.Where(item => timeSelector(item) >= fromUtc.Value);
+        }
+
+        if (toUtc.HasValue)
+        {
+            source = source.Where(item => timeSelector(item) <= toUtc.Value);
+        }
+
+        return source;
+    }
+
+    private static DateTime? ParseQueryTime(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+
+        if (DateTimeOffset.TryParse(value, out var offset))
+        {
+            return offset.UtcDateTime;
+        }
+
+        if (DateTime.TryParse(value, out var dateTime))
+        {
+            return DateTime.SpecifyKind(dateTime, DateTimeKind.Local).ToUniversalTime();
+        }
+
+        return null;
+    }
+
+    private static bool Contains(string? value, string? query)
+    {
+        return !string.IsNullOrWhiteSpace(query) &&
+            (value ?? "").Contains(query.Trim(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static IEnumerable<FileItem> SortFileItems(IEnumerable<FileItem> items, string? sort, string? direction)
+    {
+        bool descending = string.Equals(direction, "desc", StringComparison.OrdinalIgnoreCase);
+        string sortKey = (sort ?? "name").Trim().ToLowerInvariant();
+        var grouped = items.OrderByDescending(item => item.Type == "folder");
+
+        return sortKey switch
+        {
+            "type" => descending
+                ? grouped.ThenByDescending(item => item.Type).ThenBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase)
+                : grouped.ThenBy(item => item.Type).ThenBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase),
+            "size" => descending
+                ? grouped.ThenByDescending(item => item.Size).ThenBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase)
+                : grouped.ThenBy(item => item.Size).ThenBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase),
+            "modified" => descending
+                ? grouped.ThenByDescending(item => item.ModifiedTime).ThenBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase)
+                : grouped.ThenBy(item => item.ModifiedTime).ThenBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase),
+            _ => descending
+                ? grouped.ThenByDescending(item => item.Name, StringComparer.CurrentCultureIgnoreCase)
+                : grouped.ThenBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase)
+        };
+    }
+
+    private static bool EnsureRootAllowed(SharedRoot root, out string message)
+    {
+        if (SharedRootSafety.IsProtectedSharedRoot(root.PhysicalPath))
+        {
+            message = "该共享路径指向磁盘根目录或系统目录，已被安全策略阻止。请在共享路径中改为明确的业务文件夹。";
+            return false;
+        }
+
+        message = "";
+        return true;
+    }
+
+    private static string TempSharePathText(TempShare share)
+    {
+        return string.Join(" ", share.Items.Select(item =>
+            string.IsNullOrWhiteSpace(item.PhysicalPath)
+                ? $"{item.RootId}:{item.Path}"
+                : item.PhysicalPath));
+    }
+
     private static FileItem ToSharedRootFileItem(SharedRoot root)
     {
         DateTime modifiedUtc = Directory.Exists(root.PhysicalPath)
@@ -833,6 +1098,11 @@ public static class LanFileServerEndpoints
             return;
         }
 
+        if (SharedRootSafety.IsProtectedSharedRoot(root.PhysicalPath))
+        {
+            return;
+        }
+
         string fullPath = FileAccessHelpers.SafePath(root.PhysicalPath, item.Path);
         FileAccessHelpers.AddToZip(archive, root, fullPath, added);
     }
@@ -846,5 +1116,31 @@ public static class LanFileServerEndpoints
         }
 
         return fileName;
+    }
+
+    private static string SafeUploadRelativePath(string value)
+    {
+        string normalized = FileAccessHelpers.NormalizeRelativePath(value);
+        if (string.IsNullOrWhiteSpace(normalized))
+        {
+            return "upload.bin";
+        }
+
+        var safeSegments = normalized
+            .Split('/', StringSplitOptions.RemoveEmptyEntries)
+            .Select(segment =>
+            {
+                string safeSegment = segment;
+                foreach (char invalid in Path.GetInvalidFileNameChars())
+                {
+                    safeSegment = safeSegment.Replace(invalid, '-');
+                }
+
+                return safeSegment.Trim();
+            })
+            .Where(segment => !string.IsNullOrWhiteSpace(segment) && segment != "." && segment != "..")
+            .ToList();
+
+        return safeSegments.Count == 0 ? "upload.bin" : string.Join("/", safeSegments);
     }
 }

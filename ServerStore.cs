@@ -153,7 +153,8 @@ public sealed class ServerStore
             throw new InvalidOperationException("共享路径不能为空");
         }
 
-        string fullPath = NormalizeConfiguredPhysicalPath(physicalPath);
+        string fullPath = SharedRootSafety.NormalizeConfiguredPhysicalPath(physicalPath);
+        SharedRootSafety.EnsureSharedRootAllowed(fullPath);
         Directory.CreateDirectory(fullPath);
 
         var root = new SharedRoot
@@ -193,7 +194,8 @@ public sealed class ServerStore
 
             if (!string.IsNullOrWhiteSpace(request.Path))
             {
-                string fullPath = NormalizeConfiguredPhysicalPath(request.Path);
+                string fullPath = SharedRootSafety.NormalizeConfiguredPhysicalPath(request.Path);
+                SharedRootSafety.EnsureSharedRootAllowed(fullPath);
                 Directory.CreateDirectory(fullPath);
                 root.PhysicalPath = fullPath;
             }
@@ -432,7 +434,7 @@ public sealed class ServerStore
     }
 
     /// <summary>Creates a temporary share from selected files or folders inside configured shared roots.</summary>
-    public TempShare CreateTempShare(TempShareCreateRequest request)
+    public TempShare CreateTempShare(TempShareCreateRequest request, AuthContext? creator = null)
     {
         var items = request.Items
             .Where(x => !string.IsNullOrWhiteSpace(x.RootId))
@@ -445,6 +447,8 @@ public sealed class ServerStore
             throw new InvalidOperationException("临时分享至少需要选择一个文件或文件夹");
         }
 
+        ValidateSelections(items);
+
         int ttl = Math.Clamp(request.TtlMinutes ?? 30, 1, 24 * 60);
         var share = new TempShare
         {
@@ -452,6 +456,8 @@ public sealed class ServerStore
             Name = string.IsNullOrWhiteSpace(request.Name) ? "临时分享" : request.Name.Trim(),
             Key = SecurityHelpers.NewToken(18),
             Items = items,
+            CreatorId = creator?.ActorId ?? "admin",
+            CreatorName = creator?.ActorName ?? "Windows 管理员",
             CreatedAt = DateTime.UtcNow,
             ExpiresAt = DateTime.UtcNow.AddMinutes(ttl)
         };
@@ -466,13 +472,13 @@ public sealed class ServerStore
     }
 
     /// <summary>Creates a temporary share for an arbitrary Explorer right-click path.</summary>
-    public TempShare CreateTempShareForPath(string physicalPath, string? name, int? ttlMinutes)
+    public TempShare CreateTempShareForPath(string physicalPath, string? name, int? ttlMinutes, AuthContext? creator = null)
     {
-        return CreateTempShareForPaths(new[] { physicalPath }, name, ttlMinutes);
+        return CreateTempShareForPaths(new[] { physicalPath }, name, ttlMinutes, creator);
     }
 
     /// <summary>Creates a temporary share for one or more arbitrary Explorer right-click paths.</summary>
-    public TempShare CreateTempShareForPaths(IEnumerable<string> physicalPaths, string? name, int? ttlMinutes)
+    public TempShare CreateTempShareForPaths(IEnumerable<string> physicalPaths, string? name, int? ttlMinutes, AuthContext? creator = null)
     {
         var fullPaths = physicalPaths
             .Where(path => !string.IsNullOrWhiteSpace(path))
@@ -503,6 +509,8 @@ public sealed class ServerStore
             Id = SecurityHelpers.NewId("share", 6),
             Name = string.IsNullOrWhiteSpace(displayName) ? "临时分享" : displayName,
             Key = SecurityHelpers.NewToken(18),
+            CreatorId = creator?.ActorId ?? "admin",
+            CreatorName = creator?.ActorName ?? "Windows 管理员",
             CreatedAt = DateTime.UtcNow,
             ExpiresAt = DateTime.UtcNow.AddMinutes(ttl),
             Items = fullPaths.Select((fullPath, index) =>
@@ -540,18 +548,30 @@ public sealed class ServerStore
         return totalCount == 1 ? name : $"{index + 1:D2}-{name}";
     }
 
-    private static string NormalizeConfiguredPhysicalPath(string physicalPath)
+    private void ValidateSelections(IEnumerable<FileSelection> items)
     {
-        string trimmed = physicalPath.Trim().Trim('"');
-        if (OperatingSystem.IsWindows() &&
-            trimmed.Length >= 2 &&
-            char.IsLetter(trimmed[0]) &&
-            (trimmed[1] == Path.DirectorySeparatorChar || trimmed[1] == Path.AltDirectorySeparatorChar))
+        List<SharedRoot> roots;
+        lock (_sync)
         {
-            trimmed = $"{trimmed[0]}:{trimmed[1..]}";
+            roots = _config.SharedRoots.ToList();
         }
 
-        return Path.GetFullPath(trimmed);
+        foreach (var item in items)
+        {
+            var root = roots.FirstOrDefault(x =>
+                string.Equals(x.Id, item.RootId, StringComparison.OrdinalIgnoreCase));
+            if (root == null)
+            {
+                throw new InvalidOperationException("共享路径已不存在，请刷新后重试");
+            }
+
+            SharedRootSafety.EnsureSharedRootAllowed(root.PhysicalPath);
+            string fullPath = FileAccessHelpers.SafePath(root.PhysicalPath, item.Path);
+            if (!File.Exists(fullPath) && !Directory.Exists(fullPath))
+            {
+                throw new FileNotFoundException("要分享的文件或文件夹不存在", fullPath);
+            }
+        }
     }
 
     /// <summary>Returns temporary shares sorted newest first.</summary>
@@ -627,6 +647,7 @@ public sealed class ServerStore
         {
             _config.AccessLogs.Add(new AccessLogEntry
             {
+                LogId = SecurityHelpers.NewId("log", 6),
                 Time = DateTime.UtcNow,
                 ActorId = auth.ActorId,
                 ActorName = auth.ActorName,
@@ -636,11 +657,11 @@ public sealed class ServerStore
                 RemoteIp = request.HttpContext.Connection.RemoteIpAddress?.ToString() ?? ""
             });
 
-            if (_config.AccessLogs.Count > 300)
+            if (_config.AccessLogs.Count > 2000)
             {
                 _config.AccessLogs = _config.AccessLogs
                     .OrderByDescending(x => x.Time)
-                    .Take(300)
+                    .Take(2000)
                     .OrderBy(x => x.Time)
                     .ToList();
             }

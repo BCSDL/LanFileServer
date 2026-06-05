@@ -207,6 +207,9 @@
         <member name="T:LanFileServer.TempSharePathRequest">
             <summary>Request body for creating a temporary share from an arbitrary Explorer right-click path.</summary>
         </member>
+        <member name="T:LanFileServer.PagedResult`1">
+            <summary>Generic paged result used by admin list APIs.</summary>
+        </member>
         <member name="T:LanFileServer.QrCodeHelpers">
             <summary>
             Creates QR code images used for device pairing and temporary download links.
@@ -303,13 +306,13 @@
         <member name="M:LanFileServer.ServerStore.RemoveClient(System.String)">
             <summary>Removes a paired client's authorization.</summary>
         </member>
-        <member name="M:LanFileServer.ServerStore.CreateTempShare(LanFileServer.TempShareCreateRequest)">
+        <member name="M:LanFileServer.ServerStore.CreateTempShare(LanFileServer.TempShareCreateRequest,LanFileServer.AuthContext)">
             <summary>Creates a temporary share from selected files or folders inside configured shared roots.</summary>
         </member>
-        <member name="M:LanFileServer.ServerStore.CreateTempShareForPath(System.String,System.String,System.Nullable{System.Int32})">
+        <member name="M:LanFileServer.ServerStore.CreateTempShareForPath(System.String,System.String,System.Nullable{System.Int32},LanFileServer.AuthContext)">
             <summary>Creates a temporary share for an arbitrary Explorer right-click path.</summary>
         </member>
-        <member name="M:LanFileServer.ServerStore.CreateTempShareForPaths(System.Collections.Generic.IEnumerable{System.String},System.String,System.Nullable{System.Int32})">
+        <member name="M:LanFileServer.ServerStore.CreateTempShareForPaths(System.Collections.Generic.IEnumerable{System.String},System.String,System.Nullable{System.Int32},LanFileServer.AuthContext)">
             <summary>Creates a temporary share for one or more arbitrary Explorer right-click paths.</summary>
         </member>
         <member name="M:LanFileServer.ServerStore.TempShares">
@@ -326,6 +329,20 @@
         </member>
         <member name="M:LanFileServer.ServerStore.AddLog(Microsoft.AspNetCore.Http.HttpRequest,LanFileServer.AuthContext,System.String,System.String,System.String)">
             <summary>Adds a bounded audit log entry for user-visible or security-relevant operations.</summary>
+        </member>
+        <member name="T:LanFileServer.SharedRootSafety">
+            <summary>
+            Validates configured shared roots so file-management APIs cannot expose protected system areas.
+            </summary>
+        </member>
+        <member name="M:LanFileServer.SharedRootSafety.NormalizeConfiguredPhysicalPath(System.String)">
+            <summary>Normalizes user-entered Windows drive shorthand such as D\Share into D:\Share.</summary>
+        </member>
+        <member name="M:LanFileServer.SharedRootSafety.EnsureSharedRootAllowed(System.String)">
+            <summary>Throws when a shared root points at a protected system area.</summary>
+        </member>
+        <member name="M:LanFileServer.SharedRootSafety.IsProtectedSharedRoot(System.String)">
+            <summary>Returns true when the root is a drive root or protected system directory.</summary>
         </member>
         <member name="T:LanFileServer.WindowsIntegration">
             <summary>
