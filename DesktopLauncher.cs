@@ -97,11 +97,24 @@ public static class DesktopLauncher
         string token = parameters.GetValueOrDefault("token", "");
         int port = int.TryParse(parameters.GetValueOrDefault("port", ""), out int parsedPort) ? parsedPort : AppPaths.DefaultPort;
         string name = parameters.GetValueOrDefault("name", "");
-        string permission = parameters.GetValueOrDefault("permission", Permissions.ReadWrite);
+        string permission = parameters.GetValueOrDefault("permission", Permissions.ReadOnly);
+        bool promptPermission = string.Equals(parameters.GetValueOrDefault("promptPermission", ""), "1", StringComparison.OrdinalIgnoreCase);
 
         string? selectedPath = null;
+        string selectedPermission = Permissions.Normalize(permission);
         RunSta(() =>
         {
+            if (promptPermission)
+            {
+                using var permissionDialog = new RootPermissionForm(selectedPermission);
+                if (permissionDialog.ShowDialog() != DialogResult.OK)
+                {
+                    return;
+                }
+
+                selectedPermission = permissionDialog.SelectedPermission;
+            }
+
             using var dialog = new FolderBrowserDialog
             {
                 Description = "选择要作为共享路径的文件夹",
@@ -131,7 +144,7 @@ public static class DesktopLauncher
         {
             Name = string.IsNullOrWhiteSpace(name) ? Path.GetFileName(selectedPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)) : name,
             Path = selectedPath,
-            Permission = permission
+            Permission = selectedPermission
         };
 
         using var message = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{port}/api/admin/roots")
@@ -519,6 +532,80 @@ public static class DesktopLauncher
     {
         public List<string> Paths { get; set; } = new();
         public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
+    }
+
+    private sealed class RootPermissionForm : Form
+    {
+        private readonly RadioButton _readOnly = new();
+        private readonly RadioButton _readWrite = new();
+
+        public RootPermissionForm(string defaultPermission)
+        {
+            Text = "选择共享权限";
+            AutoScaleMode = AutoScaleMode.Dpi;
+            ClientSize = new System.Drawing.Size(360, 190);
+            StartPosition = FormStartPosition.CenterScreen;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+
+            var title = new Label
+            {
+                Text = "请选择这个共享文件夹的权限",
+                Left = 18,
+                Top = 18,
+                Width = 320,
+                Height = 24,
+                Font = new System.Drawing.Font(Font.FontFamily, 10, System.Drawing.FontStyle.Bold)
+            };
+
+            _readWrite.Text = "读写：允许浏览、下载、上传和删除";
+            _readWrite.Left = 22;
+            _readWrite.Top = 58;
+            _readWrite.Width = 300;
+            _readWrite.Height = 24;
+
+            _readOnly.Text = "只读：只允许浏览和下载";
+            _readOnly.Left = 22;
+            _readOnly.Top = 90;
+            _readOnly.Width = 300;
+            _readOnly.Height = 24;
+
+            if (Permissions.Normalize(defaultPermission) == Permissions.ReadOnly)
+            {
+                _readOnly.Checked = true;
+            }
+            else
+            {
+                _readWrite.Checked = true;
+            }
+
+            var ok = new Button
+            {
+                Text = "下一步",
+                DialogResult = DialogResult.OK,
+                Left = 158,
+                Top = 136,
+                Width = 92,
+                Height = 32
+            };
+
+            var cancel = new Button
+            {
+                Text = "取消",
+                DialogResult = DialogResult.Cancel,
+                Left = 260,
+                Top = 136,
+                Width = 72,
+                Height = 32
+            };
+
+            AcceptButton = ok;
+            CancelButton = cancel;
+            Controls.AddRange(new Control[] { title, _readWrite, _readOnly, ok, cancel });
+        }
+
+        public string SelectedPermission => _readOnly.Checked ? Permissions.ReadOnly : Permissions.ReadWrite;
     }
 
     private sealed class ManagerForm : Form

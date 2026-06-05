@@ -223,13 +223,13 @@ public static class HtmlPages
                 <input id="root-name" placeholder="显示名称">
                 <input id="root-path" placeholder="例如 D:\AndroidShare">
                 <select id="root-permission">
-                    <option value="readwrite">读写</option>
                     <option value="readonly">只读</option>
+                    <option value="readwrite">读写</option>
                 </select>
                 <button id="pick-root-folder">选择文件夹</button>
                 <button id="add-root" class="primary">添加路径</button>
             </div>
-            <div id="root-drop" class="drop-zone">点击这里选择文件夹，或拖入/粘贴包含绝对路径的文字。</div>
+            <div id="root-drop" class="drop-zone">点击这里选择权限和文件夹，或拖入/粘贴包含绝对路径的文字。</div>
             <div class="table-wrap">
                 <table>
                     <thead><tr><th style="width:22%">名称</th><th>路径</th><th style="width:90px">权限</th><th style="width:80px">操作</th></tr></thead>
@@ -394,6 +394,20 @@ const savedTheme = localStorage.getItem('lan-theme-mode') || 'auto';
 document.documentElement.dataset.theme = savedTheme;
 $('theme-mode').value = savedTheme;
 $('token').value = state.token;
+
+function normalizeRootPermission(value) {
+    return value === 'readwrite' ? 'readwrite' : 'readonly';
+}
+
+function saveRootPermissionDefault(value) {
+    const permission = normalizeRootPermission(value);
+    localStorage.setItem('lan-root-default-permission', permission);
+    $('root-permission').value = permission;
+    return permission;
+}
+
+$('root-permission').value = normalizeRootPermission(localStorage.getItem('lan-root-default-permission') || 'readonly');
+$('root-permission').onchange = e => saveRootPermissionDefault(e.target.value);
 
 $('theme-mode').onchange = e => {
     const mode = e.target.value || 'auto';
@@ -658,6 +672,9 @@ async function pollSharedRootRefresh(previousSignature) {
         await delay(750);
         await loadConfig();
         if (rootSignature() !== previousSignature) {
+            const previousIds = new Set(previousSignature.split('|').filter(Boolean));
+            const addedRoot = (state.config?.sharedRoots || []).find(root => !previousIds.has(root.id));
+            if (addedRoot) saveRootPermissionDefault(addedRoot.permission);
             await refreshFileManager('/');
             status('共享路径已刷新。');
             return;
@@ -732,12 +749,13 @@ function openRootFolderPicker() {
         port: state.config?.port || '5000',
         token: state.token,
         name: $('root-name').value,
-        permission: $('root-permission').value
+        permission: saveRootPermissionDefault($('root-permission').value),
+        promptPermission: '1'
     });
 
     const previousSignature = rootSignature();
     location.href = `lanfileserver://pick-folder?${params.toString()}`;
-    status('正在打开 Windows 文件夹选择器，选择完成后会自动添加共享路径。');
+    status('正在打开权限选择和 Windows 文件夹选择器，选择完成后会自动添加共享路径。');
     pollSharedRootRefresh(previousSignature).catch(e => status(e.message, false));
 }
 
@@ -776,6 +794,7 @@ $('save-device').onclick = async () => {
 $('add-root').onclick = async () => {
     try {
         const root = await api('/api/admin/roots', { method: 'POST', headers: headers(true), body: JSON.stringify({ name: $('root-name').value, path: $('root-path').value, permission: $('root-permission').value }) });
+        saveRootPermissionDefault(root.permission);
         $('root-name').value = ''; $('root-path').value = '';
         await loadConfig({ selectedRootId: root.id });
         await refreshFileManager('/');
