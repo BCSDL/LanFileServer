@@ -6,6 +6,8 @@
 4. 安装器会注册并启动 `LanFileServer` Windows 服务，设置开机自启动。
 5. 安装器会注册资源管理器右键菜单：`用 LanFileServer 临时分享`。
 
+已经安装过时，可以再次以管理员身份运行 `LanFileServer.Setup.cmd`。安装器会先停止旧服务，覆盖程序文件，再重新启动服务；不需要先卸载。
+
 安装完成后，普通用户只需要双击：
 
 `C:\ProgramData\LanFileServer\App\LanFileServer.exe`

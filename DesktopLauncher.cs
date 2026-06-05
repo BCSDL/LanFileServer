@@ -27,6 +27,12 @@ public static class DesktopLauncher
         }
 
         string command = args.FirstOrDefault() ?? "";
+        if (command.StartsWith("lanfileserver://", StringComparison.OrdinalIgnoreCase))
+        {
+            HandleProtocolCommand(command);
+            return true;
+        }
+
         if (string.Equals(command, "--install", StringComparison.OrdinalIgnoreCase))
         {
             WindowsIntegration.InstallServiceAndContextMenu();
@@ -64,6 +70,101 @@ public static class DesktopLauncher
             ApplicationConfiguration.Initialize();
             Application.Run(new ManagerForm());
         });
+    }
+
+    private static void HandleProtocolCommand(string uriText)
+    {
+        try
+        {
+            var uri = new Uri(uriText);
+            if (string.Equals(uri.Host, "pick-folder", StringComparison.OrdinalIgnoreCase))
+            {
+                PickFolderAndAddRoot(uri);
+                return;
+            }
+
+            ShowError("不支持的 LanFileServer 操作。");
+        }
+        catch (Exception ex)
+        {
+            ShowError($"执行 LanFileServer 操作失败：{ex.Message}");
+        }
+    }
+
+    private static void PickFolderAndAddRoot(Uri uri)
+    {
+        var parameters = ParseQuery(uri.Query);
+        string token = parameters.GetValueOrDefault("token", "");
+        int port = int.TryParse(parameters.GetValueOrDefault("port", ""), out int parsedPort) ? parsedPort : AppPaths.DefaultPort;
+        string name = parameters.GetValueOrDefault("name", "");
+        string permission = parameters.GetValueOrDefault("permission", Permissions.ReadWrite);
+
+        string? selectedPath = null;
+        RunSta(() =>
+        {
+            using var dialog = new FolderBrowserDialog
+            {
+                Description = "选择要作为共享路径的文件夹",
+                UseDescriptionForTitle = true,
+                ShowNewFolderButton = true
+            };
+
+            if (dialog.ShowDialog() == DialogResult.OK)
+            {
+                selectedPath = dialog.SelectedPath;
+            }
+        });
+
+        if (string.IsNullOrWhiteSpace(selectedPath))
+        {
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            ShowError("缺少管理密钥，请从管理页面重新打开文件夹选择。");
+            return;
+        }
+
+        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        var request = new AddRootRequest
+        {
+            Name = string.IsNullOrWhiteSpace(name) ? Path.GetFileName(selectedPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)) : name,
+            Path = selectedPath,
+            Permission = permission
+        };
+
+        using var message = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{port}/api/admin/roots")
+        {
+            Content = JsonContent.Create(request)
+        };
+        message.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+
+        using HttpResponseMessage response = client.Send(message);
+        string body = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new InvalidOperationException(body);
+        }
+
+        ShowInfo("共享路径已添加。请回到管理页面刷新查看。");
+    }
+
+    private static Dictionary<string, string> ParseQuery(string query)
+    {
+        return query.TrimStart('?')
+            .Split('&', StringSplitOptions.RemoveEmptyEntries)
+            .Select(part => part.Split('=', 2))
+            .Where(parts => parts.Length == 2)
+            .ToDictionary(
+                parts => DecodeQueryValue(parts[0]),
+                parts => DecodeQueryValue(parts[1]),
+                StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static string DecodeQueryValue(string value)
+    {
+        return Uri.UnescapeDataString(value.Replace("+", " ", StringComparison.Ordinal));
     }
 
     private static void ShareFromExplorer(IEnumerable<string> targetPaths)

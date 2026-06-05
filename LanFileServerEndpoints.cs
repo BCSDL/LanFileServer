@@ -865,6 +865,14 @@ public static class LanFileServerEndpoints
             if (!string.IsNullOrWhiteSpace(item.PhysicalPath))
             {
                 fullPath = item.PhysicalPath;
+                try
+                {
+                    SharedRootSafety.EnsureDirectSharePathAllowed(fullPath);
+                }
+                catch (InvalidOperationException ex)
+                {
+                    return Results.BadRequest(ex.Message);
+                }
             }
             else
             {
@@ -1088,6 +1096,15 @@ public static class LanFileServerEndpoints
     {
         if (!string.IsNullOrWhiteSpace(item.PhysicalPath))
         {
+            try
+            {
+                SharedRootSafety.EnsureDirectSharePathAllowed(item.PhysicalPath);
+            }
+            catch (InvalidOperationException)
+            {
+                return;
+            }
+
             FileAccessHelpers.AddDirectPathToZip(archive, item.PhysicalPath, added, item.Path);
             return;
         }

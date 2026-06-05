@@ -7,6 +7,8 @@ namespace LanFileServer;
 /// </summary>
 public sealed class ServerStore
 {
+    private const int MaxDirectTempShareItems = 100;
+
     private readonly object _sync = new();
     private readonly JsonSerializerOptions _jsonOptions = new()
     {
@@ -491,12 +493,19 @@ public sealed class ServerStore
             throw new InvalidOperationException("临时分享至少需要选择一个文件或文件夹");
         }
 
+        if (fullPaths.Count > MaxDirectTempShareItems)
+        {
+            throw new InvalidOperationException($"一次临时分享最多支持 {MaxDirectTempShareItems} 个项目");
+        }
+
         foreach (string fullPath in fullPaths)
         {
             if (!File.Exists(fullPath) && !Directory.Exists(fullPath))
             {
                 throw new FileNotFoundException("要分享的文件或文件夹不存在", fullPath);
             }
+
+            SharedRootSafety.EnsureDirectSharePathAllowed(fullPath);
         }
 
         int ttl = Math.Clamp(ttlMinutes ?? 30, 1, 24 * 60);

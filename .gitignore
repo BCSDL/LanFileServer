@@ -4,9 +4,12 @@ obj/
 publish/
 publish-check/
 publish-check2/
+publish-output/
 dist/
 LanFileServer-Package/
 LanFileServer-Package.zip
+LanFileServer-Install.zip
+LanFileServer-Dev.zip
 
 # Local configuration and secrets
 lanfileserver.config.json

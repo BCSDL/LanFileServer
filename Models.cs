@@ -5,8 +5,13 @@ namespace LanFileServer;
 /// </summary>
 public static class Permissions
 {
+    /// <summary>Allows clients to list and download shared files.</summary>
     public const string ReadOnly = "readonly";
+
+    /// <summary>Allows clients to list, download, upload, and delete shared files.</summary>
     public const string ReadWrite = "readwrite";
+
+    /// <summary>Allows full local administrative access.</summary>
     public const string Admin = "admin";
 
     /// <summary>Returns true when the permission grants read access.</summary>
@@ -36,203 +41,380 @@ public static class Permissions
 /// <summary>Root JSON configuration persisted for the local service.</summary>
 public sealed class ServerConfig
 {
+    /// <summary>Schema version for future configuration migrations.</summary>
     public int Version { get; set; } = 1;
+
+    /// <summary>Stable server/device identifier advertised to clients.</summary>
     public string ServerId { get; set; } = "";
+
+    /// <summary>Human-readable server/device name shown in discovery and pairing.</summary>
     public string ServerName { get; set; } = "";
+
+    /// <summary>Bearer token required for local administrator APIs.</summary>
     public string AdminToken { get; set; } = "";
+
+    /// <summary>HTTP port used by the local backend.</summary>
     public int Port { get; set; } = 5000;
+
+    /// <summary>Configured folders exposed through file-management APIs.</summary>
     public List<SharedRoot> SharedRoots { get; set; } = new();
+
+    /// <summary>Paired clients allowed to access configured shared roots.</summary>
     public List<AuthorizedClient> Clients { get; set; } = new();
+
+    /// <summary>Temporary links created for short-lived file sharing.</summary>
     public List<TempShare> TempShares { get; set; } = new();
+
+    /// <summary>Recent audit log entries for administration and file access.</summary>
     public List<AccessLogEntry> AccessLogs { get; set; } = new();
 }
 
 /// <summary>A configured physical folder that can be exposed to authorized clients.</summary>
 public sealed class SharedRoot
 {
+    /// <summary>Stable identifier used by API requests.</summary>
     public string Id { get; set; } = "";
+
+    /// <summary>Display name shown in the admin UI and clients.</summary>
     public string Name { get; set; } = "";
+
+    /// <summary>Absolute Windows folder path backing this shared root.</summary>
     public string PhysicalPath { get; set; } = "";
+
+    /// <summary>Permission granted for this root.</summary>
     public string Permission { get; set; } = Permissions.ReadWrite;
+
+    /// <summary>UTC time when this root was added.</summary>
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 }
 
 /// <summary>A paired client device with its stored token hash and permission level.</summary>
 public sealed class AuthorizedClient
 {
+    /// <summary>Stable client/device identifier.</summary>
     public string ClientId { get; set; } = "";
+
+    /// <summary>Human-readable client/device name.</summary>
     public string ClientName { get; set; } = "";
+
+    /// <summary>SHA-256 hash of the client's bearer token.</summary>
     public string TokenHash { get; set; } = "";
+
+    /// <summary>Permission granted to the client.</summary>
     public string Permission { get; set; } = Permissions.ReadOnly;
+
+    /// <summary>Whether this client can currently authenticate.</summary>
     public bool Enabled { get; set; } = true;
+
+    /// <summary>UTC time when the client was paired.</summary>
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+
+    /// <summary>UTC time when the client last authenticated successfully.</summary>
     public DateTime? LastSeenAt { get; set; }
 }
 
 /// <summary>A short-lived pairing ticket shown as a QR/pairing code on the server side.</summary>
 public sealed class PairTicket
 {
+    /// <summary>Stable pairing ticket identifier.</summary>
     public string TicketId { get; set; } = "";
+
+    /// <summary>Short code encoded in the pairing QR code.</summary>
     public string PairCode { get; set; } = "";
+
+    /// <summary>UTC time when the ticket was created.</summary>
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+
+    /// <summary>UTC time when the ticket expires.</summary>
     public DateTime ExpiresAt { get; set; } = DateTime.UtcNow.AddMinutes(2);
 }
 
 /// <summary>A client request waiting for the server user to approve or deny pairing.</summary>
 public sealed class PendingPairRequest
 {
+    /// <summary>Stable request identifier used by approve/deny APIs.</summary>
     public string RequestId { get; set; } = "";
+
+    /// <summary>Pairing ticket identifier that produced this request.</summary>
     public string TicketId { get; set; } = "";
+
+    /// <summary>Pairing code submitted by the client.</summary>
     public string PairCode { get; set; } = "";
+
+    /// <summary>Stable client/device identifier supplied by the client.</summary>
     public string ClientId { get; set; } = "";
+
+    /// <summary>Human-readable client/device name supplied by the client.</summary>
     public string ClientName { get; set; } = "";
+
+    /// <summary>Current approval lifecycle status.</summary>
     public string Status { get; set; } = PairStatuses.Pending;
+
+    /// <summary>Permission selected by the administrator.</summary>
     public string Permission { get; set; } = Permissions.ReadOnly;
+
+    /// <summary>UTC time when the request was created.</summary>
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+
+    /// <summary>UTC time when the request expires.</summary>
     public DateTime ExpiresAt { get; set; } = DateTime.UtcNow.AddMinutes(2);
+
+    /// <summary>Plain token issued only in the approval response.</summary>
     public string? IssuedToken { get; set; }
 }
 
 /// <summary>String constants for the lifecycle of a pairing request.</summary>
 public static class PairStatuses
 {
+    /// <summary>The request is waiting for administrator approval.</summary>
     public const string Pending = "pending";
+
+    /// <summary>The request has been approved and a token was issued.</summary>
     public const string Approved = "approved";
+
+    /// <summary>The request was denied by the administrator.</summary>
     public const string Denied = "denied";
+
+    /// <summary>The request expired before approval.</summary>
     public const string Expired = "expired";
 }
 
 /// <summary>A temporary share link that can expose selected files or folders until expiry or revocation.</summary>
 public sealed class TempShare
 {
+    /// <summary>Stable temporary-share identifier used in URLs.</summary>
     public string Id { get; set; } = "";
+
+    /// <summary>Display name shown on the temporary-share page.</summary>
     public string Name { get; set; } = "";
+
+    /// <summary>Secret URL key required to access this share.</summary>
     public string Key { get; set; } = "";
+
+    /// <summary>Files or folders exposed by this temporary share.</summary>
     public List<FileSelection> Items { get; set; } = new();
+
+    /// <summary>Identifier of the administrator or client that created the share.</summary>
     public string CreatorId { get; set; } = "";
+
+    /// <summary>Display name of the administrator or client that created the share.</summary>
     public string CreatorName { get; set; } = "";
+
+    /// <summary>UTC time when the share was created.</summary>
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+
+    /// <summary>UTC time when the share expires.</summary>
     public DateTime ExpiresAt { get; set; } = DateTime.UtcNow.AddMinutes(30);
+
+    /// <summary>Number of successful download operations.</summary>
     public int DownloadCount { get; set; }
+
+    /// <summary>Whether the share has been manually revoked.</summary>
     public bool Revoked { get; set; }
 }
 
 /// <summary>A selected file or folder inside a shared root, or a direct physical path for context-menu sharing.</summary>
 public sealed class FileSelection
 {
+    /// <summary>Shared-root id, or direct for Explorer context-menu shares.</summary>
     public string RootId { get; set; } = "";
+
+    /// <summary>Relative virtual path under a shared root, or display path for direct shares.</summary>
     public string Path { get; set; } = "";
+
+    /// <summary>Absolute physical path used only for direct Explorer context-menu shares.</summary>
     public string? PhysicalPath { get; set; }
 }
 
 /// <summary>A compact audit entry for file access, pairing, and administrative changes.</summary>
 public sealed class AccessLogEntry
 {
+    /// <summary>Stable log identifier used by search filters.</summary>
     public string LogId { get; set; } = "";
+
+    /// <summary>UTC time when the event occurred.</summary>
     public DateTime Time { get; set; } = DateTime.UtcNow;
+
+    /// <summary>Actor identifier, such as admin or a client id.</summary>
     public string ActorId { get; set; } = "";
+
+    /// <summary>Human-readable actor name.</summary>
     public string ActorName { get; set; } = "";
+
+    /// <summary>Action name recorded for the event.</summary>
     public string Action { get; set; } = "";
+
+    /// <summary>Target file, path, client, or share affected by the event.</summary>
     public string Target { get; set; } = "";
+
+    /// <summary>Operation result, usually success or failure text.</summary>
     public string Result { get; set; } = "";
+
+    /// <summary>Remote IP address observed for the request.</summary>
     public string RemoteIp { get; set; } = "";
 }
 
 /// <summary>Authentication result attached to an incoming HTTP request.</summary>
 public sealed class AuthContext
 {
+    /// <summary>Whether the request supplied a valid token.</summary>
     public bool IsAuthenticated { get; init; }
+
+    /// <summary>Whether the authenticated token is the administrator token.</summary>
     public bool IsAdmin { get; init; }
+
+    /// <summary>Actor identifier attached to the request.</summary>
     public string ActorId { get; init; } = "";
+
+    /// <summary>Human-readable actor name attached to the request.</summary>
     public string ActorName { get; init; } = "";
+
+    /// <summary>Normalized permission granted to the actor.</summary>
     public string Permission { get; init; } = Permissions.ReadOnly;
+
+    /// <summary>Authorized client record when the actor is a paired client.</summary>
     public AuthorizedClient? Client { get; init; }
 }
 
 /// <summary>Metadata returned to clients when listing a shared directory.</summary>
 public sealed class FileItem
 {
+    /// <summary>Shared-root id containing the item.</summary>
     public string RootId { get; set; } = "";
+
+    /// <summary>File or folder name.</summary>
     public string Name { get; set; } = "";
+
+    /// <summary>Virtual slash-based path used by file APIs.</summary>
     public string Path { get; set; } = "";
+
+    /// <summary>Item type, either file or folder.</summary>
     public string Type { get; set; } = "";
+
+    /// <summary>File size in bytes, or zero for folders.</summary>
     public long Size { get; set; }
+
+    /// <summary>Last modified time as Unix milliseconds.</summary>
     public long ModifiedTime { get; set; }
+
+    /// <summary>Lightweight change token derived from size and modification time.</summary>
     public string Etag { get; set; } = "";
 }
 
 /// <summary>Request body for updating the advertised server/device name.</summary>
 public sealed class DeviceUpdateRequest
 {
+    /// <summary>New advertised server/device name.</summary>
     public string? ServerName { get; set; }
 }
 
 /// <summary>Request body for adding a shared root from the admin UI.</summary>
 public sealed class AddRootRequest
 {
+    /// <summary>Display name for the shared folder.</summary>
     public string? Name { get; set; }
+
+    /// <summary>Absolute physical folder path to share.</summary>
     public string? Path { get; set; }
+
+    /// <summary>Requested permission for the shared folder.</summary>
     public string? Permission { get; set; }
 }
 
 /// <summary>Request body for editing an existing shared root.</summary>
 public sealed class UpdateRootRequest
 {
+    /// <summary>Replacement display name for the shared folder.</summary>
     public string? Name { get; set; }
+
+    /// <summary>Replacement absolute physical folder path.</summary>
     public string? Path { get; set; }
+
+    /// <summary>Replacement permission for the shared folder.</summary>
     public string? Permission { get; set; }
 }
 
 /// <summary>Request body for batch file operations such as delete and download as zip.</summary>
 public sealed class BatchFileRequest
 {
+    /// <summary>Selected files or folders to process.</summary>
     public List<FileSelection> Items { get; set; } = new();
 }
 
 /// <summary>Request body submitted by a client that is trying to pair with the server.</summary>
 public sealed class PairRequest
 {
+    /// <summary>Pairing code decoded from the server QR code.</summary>
     public string? PairCode { get; set; }
+
+    /// <summary>Stable client/device identifier.</summary>
     public string? ClientId { get; set; }
+
+    /// <summary>Human-readable client/device name.</summary>
     public string? ClientName { get; set; }
 }
 
 /// <summary>Request body used by the admin UI when approving a pending pairing request.</summary>
 public sealed class PairDecisionRequest
 {
+    /// <summary>Permission to grant when approving the request.</summary>
     public string? Permission { get; set; }
 }
 
 /// <summary>Request body for updating a paired client's permission or enabled state.</summary>
 public sealed class ClientPermissionRequest
 {
+    /// <summary>Replacement permission for the client.</summary>
     public string? Permission { get; set; }
+
+    /// <summary>Whether the client should be enabled or disabled.</summary>
     public bool? Enabled { get; set; }
 }
 
 /// <summary>Request body for creating a temporary share from selected shared-root items.</summary>
 public sealed class TempShareCreateRequest
 {
+    /// <summary>Display name for the temporary share.</summary>
     public string? Name { get; set; }
+
+    /// <summary>Link lifetime in minutes.</summary>
     public int? TtlMinutes { get; set; }
+
+    /// <summary>Selected shared-root files or folders to expose.</summary>
     public List<FileSelection> Items { get; set; } = new();
 }
 
 /// <summary>Request body for creating a temporary share from an arbitrary Explorer right-click path.</summary>
 public sealed class TempSharePathRequest
 {
+    /// <summary>Single absolute path from Explorer context-menu invocation.</summary>
     public string? Path { get; set; }
+
+    /// <summary>Multiple absolute paths from a batched Explorer context-menu invocation.</summary>
     public List<string> Paths { get; set; } = new();
+
+    /// <summary>Display name for the temporary share.</summary>
     public string? Name { get; set; }
+
+    /// <summary>Link lifetime in minutes.</summary>
     public int? TtlMinutes { get; set; }
 }
 
 /// <summary>Generic paged result used by admin list APIs.</summary>
 public sealed class PagedResult<T>
 {
+    /// <summary>Items on the current page.</summary>
     public List<T> Items { get; set; } = new();
+
+    /// <summary>Current one-based page number.</summary>
     public int Page { get; set; } = 1;
+
+    /// <summary>Maximum number of items returned per page.</summary>
     public int PageSize { get; set; } = 20;
+
+    /// <summary>Total number of items matching the query.</summary>
     public int Total { get; set; }
+
+    /// <summary>Total number of available pages.</summary>
     public int TotalPages { get; set; }
 }

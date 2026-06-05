@@ -8,6 +8,13 @@ namespace LanFileServer;
 /// </summary>
 public static class FileAccessHelpers
 {
+    private static readonly EnumerationOptions RecursiveZipEnumeration = new()
+    {
+        RecurseSubdirectories = true,
+        IgnoreInaccessible = true,
+        AttributesToSkip = FileAttributes.ReparsePoint
+    };
+
     /// <summary>Creates a file result with content-type detection and range support.</summary>
     public static IResult FileResult(string fullPath, bool download)
     {
@@ -112,12 +119,12 @@ public static class FileAccessHelpers
         }
 
         AddDirectoryToZip(archive, root, fullPath, addedEntries);
-        foreach (var directory in Directory.EnumerateDirectories(fullPath, "*", SearchOption.AllDirectories))
+        foreach (var directory in Directory.EnumerateDirectories(fullPath, "*", RecursiveZipEnumeration))
         {
             AddDirectoryToZip(archive, root, directory, addedEntries);
         }
 
-        foreach (var file in Directory.EnumerateFiles(fullPath, "*", SearchOption.AllDirectories))
+        foreach (var file in Directory.EnumerateFiles(fullPath, "*", RecursiveZipEnumeration))
         {
             AddFileToZip(archive, root, file, addedEntries);
         }
@@ -151,7 +158,7 @@ public static class FileAccessHelpers
             archive.CreateEntry(directoryEntry);
         }
 
-        foreach (var directory in Directory.EnumerateDirectories(fullPath, "*", SearchOption.AllDirectories))
+        foreach (var directory in Directory.EnumerateDirectories(fullPath, "*", RecursiveZipEnumeration))
         {
             string relative = Path.GetRelativePath(fullPath, directory).Replace("\\", "/");
             string entryName = $"{baseName}/{relative}/";
@@ -161,7 +168,7 @@ public static class FileAccessHelpers
             }
         }
 
-        foreach (var file in Directory.EnumerateFiles(fullPath, "*", SearchOption.AllDirectories))
+        foreach (var file in Directory.EnumerateFiles(fullPath, "*", RecursiveZipEnumeration))
         {
             string relative = Path.GetRelativePath(fullPath, file).Replace("\\", "/");
             AddDirectFileToZip(archive, file, $"{baseName}/{relative}", addedEntries);

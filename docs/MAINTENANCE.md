@@ -34,6 +34,7 @@ LanFileServer.Check.cmd
 - `dotnet test`
 - PowerShell 安装脚本语法检查
 - win-x64 self-contained publish smoke test
+- XML doc comment 检查；主项目不再忽略 `CS1591`
 
 当前测试项目是 `LanFileServer.Tests`，先覆盖权限、token/hash、首次配置创建这些基础行为。以后新增核心逻辑时，把对应测试放进这个项目。
 
@@ -56,13 +57,14 @@ LanFileServer.Publish.cmd
 ## 代码规范
 
 - C# 使用 `.editorconfig` 统一格式和基础代码风格。
-- 公开服务、模型和工具类应写 XML doc comment，也就是 C# 的 docstring。
+- 公开服务、模型和工具类必须写 XML doc comment，也就是 C# 的 docstring。
 - PowerShell 脚本尽量使用 ASCII 输出，避免 Windows PowerShell 在非 UTF-8 环境下解析中文字符串出错。
-- 不要提交 `.vs/`、`bin/`、`obj/`、`publish/`、`LanFileServer-Package/`、`lanfileserver.config.json`。
+- 不要提交 `.vs/`、`bin/`、`obj/`、`publish/`、`publish-check/`、`publish-output/`、`LanFileServer-Package/`、`LanFileServer-Package.zip`、`lanfileserver.config.json`。
 
 ## 维护建议
 
 - 新增 API 时，在 `LanFileServerEndpoints.cs` 中保持认证逻辑清晰：管理接口必须检查 `auth.IsAdmin`，文件读写接口必须检查 `CanRead` / `CanWrite`。
 - 涉及真实文件路径时必须经过 `SafePath`，不要直接拼接用户传入路径。
+- 临时分享直接物理路径时必须经过 `SharedRootSafety.EnsureDirectSharePathAllowed`，禁止系统目录、系统目录内文件和重解析点。
 - 新增 Windows 注册表或服务逻辑时，必须同步检查安装和卸载路径。
 - 改动安装脚本后先运行 `LanFileServer.Check.cmd`，避免再次出现脚本编码或语法错误。

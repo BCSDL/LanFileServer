@@ -12,7 +12,7 @@ public static class HtmlPages
     {
         return """
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="auto">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -59,7 +59,7 @@ public static class HtmlPages
 
         return $$"""
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="auto">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -107,13 +107,38 @@ public static class HtmlPages
     {
         return """
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="auto">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>LanFileServer 管理程序</title>
     <style>
-        :root { --bg: #f6f7f9; --panel: #fff; --line: #d9dee7; --text: #1f2933; --muted: #667085; --accent: #0f766e; --danger: #b42318; --soft: #ecfdf3; }
+        :root {
+            --bg: #f6f7f9; --panel: #fff; --line: #d9dee7; --row-line: #edf0f3;
+            --text: #1f2933; --muted: #667085; --accent: #0f766e; --danger: #b42318;
+            --soft: #ecfdf3; --control: #fff; --control-disabled: #f2f4f7;
+            --control-disabled-text: #98a2b3; --header-bg: #f2f4f7; --header-text: #475467;
+            --danger-bg: #fff1f0; --danger-line: #f1b7b2; --drop-bg: #fafbfc;
+            --drop-line: #98a2b3; --link: #155eef; --qr-bg: #fff; color-scheme: light;
+        }
+        :root[data-theme="dark"] {
+            --bg: #101418; --panel: #171c22; --line: #303844; --row-line: #27313b;
+            --text: #e7edf3; --muted: #9aa7b5; --accent: #2dd4bf; --danger: #fda29b;
+            --soft: #123a34; --control: #111820; --control-disabled: #202832;
+            --control-disabled-text: #778494; --header-bg: #202832; --header-text: #c6d0dc;
+            --danger-bg: #3a1717; --danger-line: #7f2b2b; --drop-bg: #111820;
+            --drop-line: #526273; --link: #8ab4ff; --qr-bg: #fff; color-scheme: dark;
+        }
+        @media (prefers-color-scheme: dark) {
+            :root[data-theme="auto"] {
+                --bg: #101418; --panel: #171c22; --line: #303844; --row-line: #27313b;
+                --text: #e7edf3; --muted: #9aa7b5; --accent: #2dd4bf; --danger: #fda29b;
+                --soft: #123a34; --control: #111820; --control-disabled: #202832;
+                --control-disabled-text: #778494; --header-bg: #202832; --header-text: #c6d0dc;
+                --danger-bg: #3a1717; --danger-line: #7f2b2b; --drop-bg: #111820;
+                --drop-line: #526273; --link: #8ab4ff; --qr-bg: #fff; color-scheme: dark;
+            }
+        }
         * { box-sizing: border-box; }
         body { margin: 0; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 14px; }
         header { background: var(--panel); border-bottom: 1px solid var(--line); padding: 14px 18px; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
@@ -123,24 +148,24 @@ public static class HtmlPages
         .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
         .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px; }
         .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
-        input, select { height: 34px; border: 1px solid var(--line); border-radius: 6px; padding: 0 9px; min-width: 160px; background: #fff; color: var(--text); }
+        input, select { height: 34px; border: 1px solid var(--line); border-radius: 6px; padding: 0 9px; min-width: 160px; background: var(--control); color: var(--text); }
         input[type="checkbox"] { min-width: auto; height: auto; }
-        button { min-height: 34px; border: 1px solid var(--line); border-radius: 6px; padding: 0 11px; background: #fff; color: var(--text); cursor: pointer; }
-        button:hover:not(:disabled) { border-color: #98a2b3; }
-        button:disabled { color: #98a2b3; background: #f2f4f7; cursor: not-allowed; }
+        button { min-height: 34px; border: 1px solid var(--line); border-radius: 6px; padding: 0 11px; background: var(--control); color: var(--text); cursor: pointer; }
+        button:hover:not(:disabled) { border-color: var(--drop-line); }
+        button:disabled { color: var(--control-disabled-text); background: var(--control-disabled); cursor: not-allowed; }
         .primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-        .danger { border-color: #f1b7b2; background: #fff1f0; color: var(--danger); }
+        .danger { border-color: var(--danger-line); background: var(--danger-bg); color: var(--danger); }
         .muted { color: var(--muted); }
         .status { min-height: 22px; color: var(--muted); }
         .ok { color: var(--accent); }
         .err { color: var(--danger); }
         table { width: 100%; border-collapse: collapse; table-layout: fixed; }
-        th, td { border-bottom: 1px solid #edf0f3; padding: 8px; text-align: left; vertical-align: middle; word-break: break-all; }
-        th { background: #f2f4f7; color: #475467; font-size: 12px; }
+        th, td { border-bottom: 1px solid var(--row-line); padding: 8px; text-align: left; vertical-align: middle; word-break: break-all; }
+        th { background: var(--header-bg); color: var(--header-text); font-size: 12px; }
         tr.selected td { background: var(--soft); }
         .table-wrap { overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
-        .name-btn { border: 0; background: transparent; color: #155eef; padding: 0; min-height: 0; text-align: left; white-space: normal; }
-        .qr { width: 220px; height: 220px; image-rendering: pixelated; border: 1px solid var(--line); border-radius: 8px; background: #fff; padding: 8px; }
+        .name-btn { border: 0; background: transparent; color: var(--link); padding: 0; min-height: 0; text-align: left; white-space: normal; }
+        .qr { width: 220px; height: 220px; image-rendering: pixelated; border: 1px solid var(--line); border-radius: 8px; background: var(--qr-bg); padding: 8px; }
         .two-col { display: grid; grid-template-columns: 260px 1fr; gap: 12px; align-items: start; }
         .pairing-layout { grid-template-columns: 1fr; }
         .pair-requests-wrap { overflow: visible; }
@@ -150,10 +175,18 @@ public static class HtmlPages
         .pair-requests-wrap th:nth-child(3), .pair-requests-wrap td:nth-child(3) { width: 168px; }
         .pair-requests-wrap td:last-child { word-break: normal; }
         .pair-requests-wrap button { margin: 2px 4px 2px 0; }
-        .filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; margin-bottom: 8px; }
+        .filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); gap: 6px; margin-bottom: 8px; }
+        .filters input, .filters select, .filters button { min-width: 0; width: 100%; }
+        .compact-filters { grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); }
         .pager { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; color: var(--muted); }
-        .drop-zone { border: 1px dashed #98a2b3; border-radius: 8px; padding: 10px 12px; color: var(--muted); background: #fafbfc; cursor: pointer; }
-        .drop-zone.dragging { border-color: var(--accent); background: #ecfdf3; color: var(--accent); }
+        .drop-zone { border: 1px dashed var(--drop-line); border-radius: 8px; padding: 10px 12px; color: var(--muted); background: var(--drop-bg); cursor: pointer; }
+        .drop-zone.dragging { border-color: var(--accent); background: var(--soft); color: var(--accent); }
+        #share-result { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; max-height: 150px; overflow: auto; }
+        #share-result p { margin: 0; max-width: 100%; }
+        #share-result .qr { width: 118px; height: 118px; padding: 4px; }
+        .share-table-wrap { max-height: 310px; overflow: auto; }
+        .compact-table th, .compact-table td { padding: 6px 8px; }
+        .share-title, .share-path { display: block; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; word-break: normal; }
         th.sortable { cursor: pointer; user-select: none; }
         @media (max-width: 900px) { .grid, .two-col { grid-template-columns: 1fr; } header { align-items: stretch; } input, select, button { flex: 1 1 130px; min-width: 0; } }
     </style>
@@ -162,6 +195,11 @@ public static class HtmlPages
 <header>
     <h1>LanFileServer 管理程序</h1>
     <div class="row" style="margin:0">
+        <select id="theme-mode" title="主题模式">
+            <option value="auto">自动</option>
+            <option value="dark">黑夜</option>
+            <option value="light">白天</option>
+        </select>
         <input id="token" type="password" placeholder="管理密钥">
         <button id="save-token">保存密钥</button>
         <a href="/">首页</a>
@@ -188,9 +226,10 @@ public static class HtmlPages
                     <option value="readwrite">读写</option>
                     <option value="readonly">只读</option>
                 </select>
+                <button id="pick-root-folder">选择文件夹</button>
                 <button id="add-root" class="primary">添加路径</button>
             </div>
-            <div id="root-drop" class="drop-zone">可拖入包含路径文字的项目，或把文件夹绝对路径粘贴到路径框。</div>
+            <div id="root-drop" class="drop-zone">点击这里选择文件夹，或拖入/粘贴包含绝对路径的文字。</div>
             <div class="table-wrap">
                 <table>
                     <thead><tr><th style="width:22%">名称</th><th>路径</th><th style="width:90px">权限</th><th style="width:80px">操作</th></tr></thead>
@@ -281,7 +320,7 @@ public static class HtmlPages
         <div class="panel">
             <h2>临时分享</h2>
             <div id="share-result"></div>
-            <div class="filters">
+            <div class="filters compact-filters">
                 <input id="share-client-filter" placeholder="客户端/创建者">
                 <input id="share-from-filter" type="datetime-local" title="开始时间">
                 <input id="share-to-filter" type="datetime-local" title="结束时间">
@@ -289,7 +328,7 @@ public static class HtmlPages
                 <input id="share-path-filter" placeholder="路径">
                 <button id="share-search">查询</button>
             </div>
-            <div class="table-wrap">
+            <div class="table-wrap compact-table share-table-wrap">
                 <table>
                     <thead><tr><th>名称</th><th style="width:130px">过期</th><th style="width:90px">次数</th><th style="width:120px">创建者</th><th style="width:120px">操作</th></tr></thead>
                     <tbody id="temp-shares"></tbody>
@@ -351,7 +390,16 @@ const state = {
     logTotalPages: 1
 };
 const $ = id => document.getElementById(id);
+const savedTheme = localStorage.getItem('lan-theme-mode') || 'auto';
+document.documentElement.dataset.theme = savedTheme;
+$('theme-mode').value = savedTheme;
 $('token').value = state.token;
+
+$('theme-mode').onchange = e => {
+    const mode = e.target.value || 'auto';
+    document.documentElement.dataset.theme = mode;
+    localStorage.setItem('lan-theme-mode', mode);
+};
 
 function headers(json = false) {
     const h = { Authorization: `Bearer ${state.token}` };
@@ -384,6 +432,16 @@ function fmtSize(bytes) {
     return `${size.toFixed(i ? 1 : 0)} ${units[i]}`;
 }
 
+function escapeHtml(value) {
+    return String(value ?? '').replace(/[&<>"']/g, char => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;'
+    }[char]));
+}
+
 function parentPath(path) {
     const p = (path || '/').replace(/\/$/, '');
     const i = p.lastIndexOf('/');
@@ -401,38 +459,53 @@ function selectedItems() {
     });
 }
 
-async function loadConfig() {
+async function loadConfig(options = {}) {
+    const selectedRootId = options.selectedRootId || rootId();
     state.config = await api('/api/admin/config', { headers: headers() });
     $('server-name').value = state.config.serverName;
     $('device-info').textContent = `${state.config.serverId} | ${state.config.host}:${state.config.port} | 配置: ${state.config.configPath}`;
-    renderRoots();
+    renderRoots(selectedRootId);
     renderClients();
-    await loadTempShares();
-    await loadLogs();
-    await loadPairRequests();
+
+    if (options.refreshActivity) {
+        await Promise.all([loadTempShares(), loadLogs(), loadPairRequests()]);
+    }
 }
 
-function renderRoots() {
+function renderRoots(selectedRootId = '') {
     $('roots').innerHTML = '';
     $('root-select').innerHTML = '';
     for (const root of state.config.sharedRoots) {
         const tr = document.createElement('tr');
-        tr.innerHTML = `<td>${root.name}</td><td>${root.physicalPath}</td><td>${root.permission}</td><td><button class="danger" data-id="${root.id}">删除</button></td>`;
+        tr.innerHTML = `<td>${escapeHtml(root.name)}</td><td>${escapeHtml(root.physicalPath)}</td><td>${escapeHtml(root.permission)}</td><td><button class="danger" data-id="${escapeHtml(root.id)}">删除</button></td>`;
         tr.querySelector('button').onclick = () => deleteRoot(root.id);
         $('roots').appendChild(tr);
         const opt = document.createElement('option');
         opt.value = root.id;
         opt.textContent = `${root.name} (${root.permission})`;
+        if (root.id === selectedRootId) opt.selected = true;
         $('root-select').appendChild(opt);
     }
     if (state.config.sharedRoots.length === 0) $('roots').innerHTML = '<tr><td colspan="4" class="muted">还没有共享路径，请先添加一个或多个文件路径。</td></tr>';
+}
+
+async function refreshFileManager(path = '/') {
+    state.path = path;
+    state.filePage = 1;
+    if (rootId()) {
+        await loadFiles(path);
+    } else {
+        state.files = [];
+        state.selected.clear();
+        renderFiles({ page: 1, totalPages: 1, total: 0 });
+    }
 }
 
 function renderClients() {
     $('clients').innerHTML = '';
     for (const c of state.config.clients) {
         const tr = document.createElement('tr');
-        tr.innerHTML = `<td>${c.clientName}<br><span class="muted">${c.clientId}</span></td><td>${c.permission}</td><td>${c.enabled ? '启用' : '禁用'}</td><td><button data-id="${c.clientId}">${c.enabled ? '禁用' : '启用'}</button> <button class="danger" data-del="${c.clientId}">撤销</button></td>`;
+        tr.innerHTML = `<td>${escapeHtml(c.clientName)}<br><span class="muted">${escapeHtml(c.clientId)}</span></td><td>${escapeHtml(c.permission)}</td><td>${c.enabled ? '启用' : '禁用'}</td><td><button data-id="${escapeHtml(c.clientId)}">${c.enabled ? '禁用' : '启用'}</button> <button class="danger" data-del="${escapeHtml(c.clientId)}">撤销</button></td>`;
         tr.querySelector('[data-id]').onclick = () => updateClient(c.clientId, { enabled: !c.enabled });
         tr.querySelector('[data-del]').onclick = () => revokeClient(c.clientId);
         $('clients').appendChild(tr);
@@ -443,7 +516,7 @@ function renderClients() {
 async function loadTempShares() {
     const params = new URLSearchParams({
         page: state.sharePage,
-        pageSize: 12,
+        pageSize: 5,
         client: $('share-client-filter').value,
         from: $('share-from-filter').value,
         to: $('share-to-filter').value,
@@ -460,7 +533,9 @@ function renderTempShares(items, result) {
     $('temp-shares').innerHTML = '';
     for (const s of items || []) {
         const tr = document.createElement('tr');
-        tr.innerHTML = `<td><a href="${s.url}" target="_blank">${s.name}</a><br><span class="muted">${s.revoked ? '已撤销' : s.id}</span><br><span class="muted">${s.pathText || ''}</span></td><td>${fmtTime(s.expiresAt)}</td><td>${s.downloadCount}</td><td>${s.creatorName || s.creatorId || '-'}</td><td><button class="danger" data-id="${s.id}">撤销</button></td>`;
+        const shareName = escapeHtml(s.name);
+        const pathText = escapeHtml(s.pathText || '');
+        tr.innerHTML = `<td><a class="share-title" href="${escapeHtml(s.url)}" target="_blank" title="${shareName}">${shareName}</a><span class="muted">${s.revoked ? '已撤销' : escapeHtml(s.id)}</span><span class="muted share-path" title="${pathText}">${pathText}</span></td><td>${fmtTime(s.expiresAt)}</td><td>${s.downloadCount}</td><td>${escapeHtml(s.creatorName || s.creatorId || '-')}</td><td><button class="danger" data-id="${escapeHtml(s.id)}">撤销</button></td>`;
         tr.querySelector('button').onclick = () => revokeTempShare(s.id);
         $('temp-shares').appendChild(tr);
     }
@@ -490,7 +565,7 @@ function renderLogs(items, result) {
     $('logs').innerHTML = '';
     for (const log of items || []) {
         const tr = document.createElement('tr');
-        tr.innerHTML = `<td>${fmtTime(log.time)}</td><td>${log.actorName || log.actorId || log.remoteIp}</td><td>${log.action}</td><td>${log.target}</td><td>${log.logId || '-'}</td><td>${log.result}</td>`;
+        tr.innerHTML = `<td>${fmtTime(log.time)}</td><td>${escapeHtml(log.actorName || log.actorId || log.remoteIp)}</td><td>${escapeHtml(log.action)}</td><td>${escapeHtml(log.target)}</td><td>${escapeHtml(log.logId || '-')}</td><td>${escapeHtml(log.result)}</td>`;
         $('logs').appendChild(tr);
     }
     if (!items?.length) $('logs').innerHTML = '<tr><td colspan="6" class="muted">暂无访问日志。</td></tr>';
@@ -526,9 +601,10 @@ function renderFiles(pageResult = null) {
         const key = `${file.rootId}:${file.path.replace(/^\//, '')}`;
         const tr = document.createElement('tr');
         tr.dataset.key = key;
+        const fileName = escapeHtml(file.name);
         const name = file.type === 'folder'
-            ? `<button class="name-btn">${file.name}</button>`
-            : `<a href="/api/view?rootId=${encodeURIComponent(file.rootId)}&path=${encodeURIComponent(file.path)}" target="_blank">${file.name}</a>`;
+            ? `<button class="name-btn">${fileName}</button>`
+            : `<a href="/api/view?rootId=${encodeURIComponent(file.rootId)}&path=${encodeURIComponent(file.path)}" target="_blank">${fileName}</a>`;
         tr.innerHTML = `<td><input type="checkbox"></td><td>${name}</td><td>${file.type === 'folder' ? '文件夹' : '文件'}</td><td>${fmtSize(file.size)}</td><td>${fmtTime(file.modifiedTime)}</td>`;
         tr.querySelector('input').onchange = e => { e.target.checked ? state.selected.add(key) : state.selected.delete(key); updateSelection(); };
         if (file.type === 'folder') tr.querySelector('.name-btn').onclick = () => { state.filePage = 1; loadFiles(file.path); };
@@ -559,7 +635,8 @@ async function loadPairRequests() {
     $('pair-requests').innerHTML = '';
     for (const r of rows) {
         const tr = document.createElement('tr');
-        tr.innerHTML = `<td>${r.clientName}<br><span class="muted">${r.clientId}</span></td><td>${r.status}</td><td>${r.status === 'pending' ? `<button data-r="${r.requestId}" data-p="readonly">只读</button> <button data-r="${r.requestId}" data-p="readwrite">读写</button> <button class="danger" data-d="${r.requestId}">拒绝</button>` : '-'}</td>`;
+        const requestId = escapeHtml(r.requestId);
+        tr.innerHTML = `<td>${escapeHtml(r.clientName)}<br><span class="muted">${escapeHtml(r.clientId)}</span></td><td>${escapeHtml(r.status)}</td><td>${r.status === 'pending' ? `<button data-r="${requestId}" data-p="readonly">只读</button> <button data-r="${requestId}" data-p="readwrite">读写</button> <button class="danger" data-d="${requestId}">拒绝</button>` : '-'}</td>`;
         for (const btn of tr.querySelectorAll('[data-r]')) btn.onclick = () => approvePair(btn.dataset.r, btn.dataset.p);
         const deny = tr.querySelector('[data-d]');
         if (deny) deny.onclick = () => denyPair(deny.dataset.d);
@@ -568,18 +645,33 @@ async function loadPairRequests() {
     if (rows.length === 0) $('pair-requests').innerHTML = '<tr><td colspan="3" class="muted">暂无配对请求。</td></tr>';
 }
 
+function rootSignature() {
+    return (state.config?.sharedRoots || []).map(root => root.id).join('|');
+}
+
+function delay(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function pollSharedRootRefresh(previousSignature) {
+    for (let attempt = 0; attempt < 8; attempt++) {
+        await delay(750);
+        await loadConfig();
+        if (rootSignature() !== previousSignature) {
+            await refreshFileManager('/');
+            status('共享路径已刷新。');
+            return;
+        }
+    }
+
+    status('没有检测到新的共享路径。如果已经完成选择，请点击刷新或重新打开管理页。', false);
+}
+
 async function deleteRoot(id) {
     if (!confirm('确定删除这个共享路径配置吗？不会删除磁盘文件。')) return;
     await api(`/api/admin/roots/${encodeURIComponent(id)}`, { method: 'DELETE', headers: headers() });
     await loadConfig();
-    state.path = '/';
-    state.filePage = 1;
-    if (rootId()) {
-        await loadFiles('/');
-    } else {
-        state.files = [];
-        renderFiles({ page: 1, totalPages: 1, total: 0 });
-    }
+    await refreshFileManager('/');
 }
 
 async function updateClient(id, body) {
@@ -601,6 +693,7 @@ async function revokeTempShare(id) {
 async function approvePair(id, permission) {
     await api(`/api/admin/pairing/requests/${encodeURIComponent(id)}/approve`, { method: 'POST', headers: headers(true), body: JSON.stringify({ permission }) });
     await loadConfig();
+    await loadPairRequests();
 }
 
 async function denyPair(id) {
@@ -629,6 +722,25 @@ async function uploadFiles(files) {
     } catch (e) { status(e.message, false); }
 }
 
+function openRootFolderPicker() {
+    if (!state.token) {
+        status('请先保存管理密钥。', false);
+        return;
+    }
+
+    const params = new URLSearchParams({
+        port: state.config?.port || '5000',
+        token: state.token,
+        name: $('root-name').value,
+        permission: $('root-permission').value
+    });
+
+    const previousSignature = rootSignature();
+    location.href = `lanfileserver://pick-folder?${params.toString()}`;
+    status('正在打开 Windows 文件夹选择器，选择完成后会自动添加共享路径。');
+    pollSharedRootRefresh(previousSignature).catch(e => status(e.message, false));
+}
+
 function setupDropZone(id, onDrop) {
     const zone = $(id);
     zone.ondragover = event => {
@@ -646,7 +758,11 @@ function setupDropZone(id, onDrop) {
 $('save-token').onclick = async () => {
     state.token = $('token').value.trim();
     localStorage.setItem('lan-admin-token', state.token);
-    try { await loadConfig(); status('管理密钥已保存。'); } catch (e) { status(e.message, false); }
+    try {
+        await loadConfig({ refreshActivity: true });
+        await refreshFileManager('/');
+        status('管理密钥已保存。');
+    } catch (e) { status(e.message, false); }
 };
 
 $('save-device').onclick = async () => {
@@ -659,9 +775,10 @@ $('save-device').onclick = async () => {
 
 $('add-root').onclick = async () => {
     try {
-        await api('/api/admin/roots', { method: 'POST', headers: headers(true), body: JSON.stringify({ name: $('root-name').value, path: $('root-path').value, permission: $('root-permission').value }) });
+        const root = await api('/api/admin/roots', { method: 'POST', headers: headers(true), body: JSON.stringify({ name: $('root-name').value, path: $('root-path').value, permission: $('root-permission').value }) });
         $('root-name').value = ''; $('root-path').value = '';
-        await loadConfig();
+        await loadConfig({ selectedRootId: root.id });
+        await refreshFileManager('/');
         status('共享路径已添加。');
     } catch (e) { status(e.message, false); }
 };
@@ -678,6 +795,8 @@ $('add-files').onclick = () => $('file-input').click();
 $('add-folder').onclick = () => $('folder-input').click();
 $('file-input').onchange = e => uploadFiles(e.target.files).finally(() => { e.target.value = ''; });
 $('folder-input').onchange = e => uploadFiles(e.target.files).finally(() => { e.target.value = ''; });
+$('pick-root-folder').onclick = openRootFolderPicker;
+$('root-drop').onclick = openRootFolderPicker;
 for (const th of document.querySelectorAll('th.sortable')) {
     th.onclick = () => {
         const nextSort = th.dataset.sort;
@@ -699,7 +818,8 @@ setupDropZone('root-drop', event => {
         return;
     }
 
-    status('浏览器无法读取拖入文件夹的绝对路径，请复制文件夹路径到路径框。', false);
+    status('浏览器不会暴露拖入文件夹的真实路径，已改用 Windows 文件夹选择器。');
+    openRootFolderPicker();
 });
 
 $('share-search').onclick = () => { state.sharePage = 1; loadTempShares().catch(e => status(e.message, false)); };
@@ -742,7 +862,7 @@ $('delete').onclick = async () => {
 $('temp-share').onclick = async () => {
     try {
         const result = await api('/api/admin/temp-shares', { method: 'POST', headers: headers(true), body: JSON.stringify({ name: '临时结果分享', ttlMinutes: 30, items: selectedItems() }) });
-        $('share-result').innerHTML = `<p><a href="${result.url}" target="_blank">${result.url}</a></p><img class="qr" src="${result.qrDataUrl}" alt="临时分享二维码">`;
+        $('share-result').innerHTML = `<p><a href="${escapeHtml(result.url)}" target="_blank">${escapeHtml(result.url)}</a></p><img class="qr" src="${escapeHtml(result.qrDataUrl)}" alt="临时分享二维码">`;
         state.sharePage = 1;
         await loadTempShares();
         status('临时分享二维码已生成。');
@@ -759,8 +879,8 @@ $('make-pair').onclick = async () => {
     } catch (e) { status(e.message, false); }
 };
 
-setInterval(() => loadPairRequests().catch(() => {}), 5000);
-if (state.token) loadConfig().then(() => loadFiles('/').catch(() => {})).catch(e => status(e.message, false));
+setInterval(() => loadPairRequests().catch(() => {}), 10000);
+if (state.token) loadConfig({ refreshActivity: true }).then(() => refreshFileManager('/').catch(() => {})).catch(e => status(e.message, false));
 </script>
 </body>
 </html>

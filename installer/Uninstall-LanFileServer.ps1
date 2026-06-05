@@ -17,6 +17,7 @@ Start-Sleep -Seconds 2
 Remove-Item -LiteralPath "HKLM:\Software\Classes\*\shell\LanFileServerTempShare" -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath "HKLM:\Software\Classes\Directory\shell\LanFileServerTempShare" -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath "HKLM:\Software\Classes\Folder\shell\LanFileServerTempShare" -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath "HKLM:\Software\Classes\lanfileserver" -Recurse -Force -ErrorAction SilentlyContinue
 
 Write-Host "LanFileServer service and context menu removed."
 Write-Host "Config is kept at C:\ProgramData\LanFileServer\Config."

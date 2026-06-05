@@ -214,6 +214,73 @@ public sealed class CoreBehaviorTests
     }
 
     [Fact]
+    public void ServerStore_CreateDirectTempShareRejectsDriveRoot()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+        string? previousOverride = Environment.GetEnvironmentVariable("LANFILESERVER_CONFIG_DIR");
+
+        try
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", tempDirectory);
+            string driveRoot = Path.GetPathRoot(tempDirectory) ?? "C:\\";
+            var store = new ServerStore(AppContext.BaseDirectory);
+
+            Assert.Throws<InvalidOperationException>(() => store.CreateTempShareForPaths(new[] { driveRoot }, null, 30));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", previousOverride);
+
+            if (Directory.Exists(tempDirectory))
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void ServerStore_CreateDirectTempShareRejectsOversizedBatch()
+    {
+        string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+        string configDirectory = Path.Combine(tempDirectory, "config");
+        string dataDirectory = Path.Combine(tempDirectory, "data");
+        string? previousOverride = Environment.GetEnvironmentVariable("LANFILESERVER_CONFIG_DIR");
+
+        try
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", configDirectory);
+            Directory.CreateDirectory(dataDirectory);
+
+            var paths = Enumerable.Range(0, 101)
+                .Select(index =>
+                {
+                    string path = Path.Combine(dataDirectory, $"result-{index:D3}.txt");
+                    File.WriteAllText(path, "result");
+                    return path;
+                })
+                .ToList();
+
+            var store = new ServerStore(AppContext.BaseDirectory);
+
+            Assert.Throws<InvalidOperationException>(() => store.CreateTempShareForPaths(paths, null, 30));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", previousOverride);
+
+            if (Directory.Exists(tempDirectory))
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
     public void ServerStore_CreateTempShareRejectsRemovedRootSelection()
     {
         string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));

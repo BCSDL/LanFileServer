@@ -6,6 +6,8 @@ namespace LanFileServer;
 public static class SharedRootSafety
 {
     private const string ProtectedRootMessage = "不要共享磁盘根目录、Windows、Program Files 或 ProgramData 等系统目录。请改为共享明确的业务文件夹。";
+    private const string ProtectedDirectShareMessage = "不要临时分享磁盘根目录、Windows、Program Files、ProgramData 等系统目录或其中的文件。请改为分享明确的业务文件。";
+    private const string ReparsePointMessage = "不要分享符号链接、快捷映射或其他重解析点。请直接分享真实文件夹或文件。";
 
     /// <summary>Normalizes user-entered Windows drive shorthand such as D\Share into D:\Share.</summary>
     public static string NormalizeConfiguredPhysicalPath(string physicalPath)
@@ -28,6 +30,21 @@ public static class SharedRootSafety
         if (IsProtectedSharedRoot(physicalPath))
         {
             throw new InvalidOperationException(ProtectedRootMessage);
+        }
+    }
+
+    /// <summary>Throws when a direct temporary-share path points at protected or redirected storage.</summary>
+    public static void EnsureDirectSharePathAllowed(string physicalPath)
+    {
+        string fullPath = Path.GetFullPath(physicalPath);
+        if (IsProtectedSharedRoot(fullPath))
+        {
+            throw new InvalidOperationException(ProtectedDirectShareMessage);
+        }
+
+        if (IsReparsePoint(fullPath))
+        {
+            throw new InvalidOperationException(ReparsePointMessage);
         }
     }
 
@@ -80,5 +97,17 @@ public static class SharedRootSafety
     {
         return Path.GetFullPath(path)
             .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+    }
+
+    private static bool IsReparsePoint(string path)
+    {
+        try
+        {
+            return File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint);
+        }
+        catch
+        {
+            return false;
+        }
     }
 }

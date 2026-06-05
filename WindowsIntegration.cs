@@ -70,6 +70,7 @@ public static class WindowsIntegration
 
         RunSc("description", AppPaths.ServiceName, "局域网多设备安全文件访问后端服务");
         RegisterContextMenu(exe);
+        RegisterUrlProtocol(exe);
         RunSc("start", AppPaths.ServiceName);
     }
 
@@ -85,6 +86,7 @@ public static class WindowsIntegration
         RunSc("stop", AppPaths.ServiceName);
         RunSc("delete", AppPaths.ServiceName);
         UnregisterContextMenu();
+        UnregisterUrlProtocol();
     }
 
     /// <summary>Checks whether the LanFileServer Windows service is registered.</summary>
@@ -149,10 +151,26 @@ public static class WindowsIntegration
         command.SetValue("", $"\"{exe}\" --share \"%1\"");
     }
 
+    private static void RegisterUrlProtocol(string exe)
+    {
+        using RegistryKey key = Registry.LocalMachine.CreateSubKey(@"Software\Classes\lanfileserver");
+        key.SetValue("", "URL:LanFileServer Protocol");
+        key.SetValue("URL Protocol", "");
+        key.SetValue("Icon", exe);
+
+        using RegistryKey command = key.CreateSubKey(@"shell\open\command");
+        command.SetValue("", $"\"{exe}\" \"%1\"");
+    }
+
     private static void UnregisterContextMenu()
     {
         Registry.LocalMachine.DeleteSubKeyTree(@"Software\Classes\*\shell\LanFileServerTempShare", throwOnMissingSubKey: false);
         Registry.LocalMachine.DeleteSubKeyTree(@"Software\Classes\Directory\shell\LanFileServerTempShare", throwOnMissingSubKey: false);
         Registry.LocalMachine.DeleteSubKeyTree(@"Software\Classes\Folder\shell\LanFileServerTempShare", throwOnMissingSubKey: false);
+    }
+
+    private static void UnregisterUrlProtocol()
+    {
+        Registry.LocalMachine.DeleteSubKeyTree(@"Software\Classes\lanfileserver", throwOnMissingSubKey: false);
     }
 }
