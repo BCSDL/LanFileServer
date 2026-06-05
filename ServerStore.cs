@@ -153,7 +153,7 @@ public sealed class ServerStore
             throw new InvalidOperationException("共享路径不能为空");
         }
 
-        string fullPath = Path.GetFullPath(physicalPath);
+        string fullPath = NormalizeConfiguredPhysicalPath(physicalPath);
         Directory.CreateDirectory(fullPath);
 
         var root = new SharedRoot
@@ -193,7 +193,7 @@ public sealed class ServerStore
 
             if (!string.IsNullOrWhiteSpace(request.Path))
             {
-                string fullPath = Path.GetFullPath(request.Path.Trim());
+                string fullPath = NormalizeConfiguredPhysicalPath(request.Path);
                 Directory.CreateDirectory(fullPath);
                 root.PhysicalPath = fullPath;
             }
@@ -538,6 +538,20 @@ public sealed class ServerStore
     {
         string name = Path.GetFileName(fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
         return totalCount == 1 ? name : $"{index + 1:D2}-{name}";
+    }
+
+    private static string NormalizeConfiguredPhysicalPath(string physicalPath)
+    {
+        string trimmed = physicalPath.Trim().Trim('"');
+        if (OperatingSystem.IsWindows() &&
+            trimmed.Length >= 2 &&
+            char.IsLetter(trimmed[0]) &&
+            (trimmed[1] == Path.DirectorySeparatorChar || trimmed[1] == Path.AltDirectorySeparatorChar))
+        {
+            trimmed = $"{trimmed[0]}:{trimmed[1..]}";
+        }
+
+        return Path.GetFullPath(trimmed);
     }
 
     /// <summary>Returns temporary shares sorted newest first.</summary>

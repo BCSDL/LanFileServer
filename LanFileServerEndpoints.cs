@@ -221,6 +221,17 @@ public static class LanFileServerEndpoints
                 return Results.Unauthorized();
             }
 
+            if (string.IsNullOrWhiteSpace(rootId))
+            {
+                var roots = store.Snapshot().SharedRoots
+                    .Select(ToSharedRootFileItem)
+                    .OrderBy(x => x.Name, StringComparer.CurrentCultureIgnoreCase)
+                    .ToList();
+
+                store.AddLog(request, auth, "list-roots", "/", "ok");
+                return Results.Ok(roots);
+            }
+
             var root = ResolveRoot(store, rootId);
             if (root == null)
             {
@@ -784,6 +795,24 @@ public static class LanFileServerEndpoints
     private static string TempShareUrl(string baseUrl, TempShare share)
     {
         return $"{baseUrl}/share/{Uri.EscapeDataString(share.Id)}?key={Uri.EscapeDataString(share.Key)}";
+    }
+
+    private static FileItem ToSharedRootFileItem(SharedRoot root)
+    {
+        DateTime modifiedUtc = Directory.Exists(root.PhysicalPath)
+            ? Directory.GetLastWriteTimeUtc(root.PhysicalPath)
+            : root.CreatedAt;
+
+        return new FileItem
+        {
+            RootId = root.Id,
+            Name = string.IsNullOrWhiteSpace(root.Name) ? root.Id : root.Name,
+            Path = "/",
+            Type = "folder",
+            Size = 0,
+            ModifiedTime = new DateTimeOffset(modifiedUtc).ToUnixTimeMilliseconds(),
+            Etag = $"root-{modifiedUtc.Ticks}"
+        };
     }
 
     private static void AddTempShareItemToZip(

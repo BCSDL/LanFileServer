@@ -140,6 +140,45 @@ public sealed class CoreBehaviorTests
     }
 
     [Fact]
+    public void ServerStore_AddRootNormalizesWindowsDriveShorthand()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+        string configDirectory = Path.Combine(tempDirectory, "config");
+        string dataDirectory = Path.Combine(tempDirectory, "data");
+        string? previousOverride = Environment.GetEnvironmentVariable("LANFILESERVER_CONFIG_DIR");
+
+        try
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", configDirectory);
+
+            string shorthandPath = dataDirectory.Remove(1, 1);
+            var store = new ServerStore(AppContext.BaseDirectory);
+            SharedRoot root = store.AddRoot(new AddRootRequest
+            {
+                Name = "data",
+                Path = shorthandPath,
+                Permission = Permissions.ReadWrite
+            });
+
+            Assert.Equal(Path.GetFullPath(dataDirectory), root.PhysicalPath);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", previousOverride);
+
+            if (Directory.Exists(tempDirectory))
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
     public void ServerStore_CreatesInitialConfigInOverrideDirectory()
     {
         string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));

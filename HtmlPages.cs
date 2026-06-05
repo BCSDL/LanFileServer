@@ -30,11 +30,11 @@ public static class HtmlPages
 <body>
     <main>
         <h1>局域网安全文件访问服务</h1>
-        <p>这是 Windows 服务端。普通用户可以通过临时分享二维码访问结果文件；已配对客户端可以通过专属 token 浏览、缓存、上传或下载授权目录。</p>
+        <p>这是 Windows 服务端。普通用户可以通过临时分享二维码访问结果文件；已配对客户端可以通过专属 token 浏览、缓存或下载授权目录。</p>
         <div class="panel">
             <p><a href="/admin">进入本地管理程序</a></p>
             <p>客户端发现接口：<code>/api/device</code></p>
-            <p>文件访问接口：<code>/api/files</code>、<code>/api/download</code>、<code>/api/upload</code></p>
+            <p>文件访问接口：<code>/api/files</code>、<code>/api/download</code></p>
         </div>
     </main>
 </body>
@@ -142,6 +142,12 @@ public static class HtmlPages
         .name-btn { border: 0; background: transparent; color: #155eef; padding: 0; min-height: 0; text-align: left; white-space: normal; }
         .qr { width: 220px; height: 220px; image-rendering: pixelated; border: 1px solid var(--line); border-radius: 8px; background: #fff; padding: 8px; }
         .two-col { display: grid; grid-template-columns: 260px 1fr; gap: 12px; align-items: start; }
+        .pairing-layout { grid-template-columns: 1fr; }
+        .pair-requests-wrap { overflow: visible; }
+        .pair-requests-wrap table { table-layout: auto; }
+        .pair-requests-wrap th:first-child, .pair-requests-wrap td:first-child { width: 44%; word-break: normal; overflow-wrap: anywhere; }
+        .pair-requests-wrap td:last-child { word-break: normal; }
+        .pair-requests-wrap button { margin: 2px 4px 2px 0; }
         @media (max-width: 900px) { .grid, .two-col { grid-template-columns: 1fr; } header { align-items: stretch; } input, select, button { flex: 1 1 130px; min-width: 0; } }
     </style>
 </head>
@@ -206,11 +212,9 @@ public static class HtmlPages
         <div class="row">
             <button id="parent">上一级</button>
             <button id="refresh">刷新</button>
-            <button id="upload" class="primary">上传文件</button>
             <button id="zip" disabled>下载所选</button>
             <button id="temp-share" disabled>生成临时分享二维码</button>
             <button id="delete" class="danger" disabled>删除所选</button>
-            <input id="file-input" type="file" multiple hidden>
         </div>
         <div class="table-wrap">
             <table>
@@ -223,14 +227,14 @@ public static class HtmlPages
     <section class="grid">
         <div class="panel">
             <h2>设备配对二维码</h2>
-            <div class="two-col">
+            <div class="two-col pairing-layout">
                 <div>
                     <button id="make-pair" class="primary">生成配对二维码</button>
                     <p class="muted">二维码有效期 2 分钟。客户端扫码后，下面会出现待确认请求。</p>
                     <img id="pair-qr" class="qr" alt="配对二维码" hidden>
                     <p id="pair-code" class="muted"></p>
                 </div>
-                <div class="table-wrap">
+                <div class="table-wrap pair-requests-wrap">
                     <table>
                         <thead><tr><th>客户端</th><th style="width:90px">状态</th><th style="width:180px">操作</th></tr></thead>
                         <tbody id="pair-requests"></tbody>
@@ -492,17 +496,6 @@ $('add-root').onclick = async () => {
 $('root-select').onchange = () => { state.path = '/'; loadFiles('/').catch(e => status(e.message, false)); };
 $('parent').onclick = () => loadFiles(parentPath(state.path)).catch(e => status(e.message, false));
 $('refresh').onclick = () => loadFiles(state.path).catch(e => status(e.message, false));
-$('upload').onclick = () => $('file-input').click();
-$('file-input').onchange = async () => {
-    const form = new FormData();
-    for (const f of $('file-input').files) form.append('files', f);
-    try {
-        await api(`/api/upload?rootId=${encodeURIComponent(rootId())}&path=${encodeURIComponent(state.path)}`, { method: 'POST', headers: headers(), body: form });
-        $('file-input').value = '';
-        await loadFiles();
-        status('上传完成。');
-    } catch (e) { status(e.message, false); }
-};
 
 $('select-all').onchange = e => {
     if (e.target.checked) {
