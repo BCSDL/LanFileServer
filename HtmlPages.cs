@@ -387,7 +387,8 @@ const state = {
     sharePage: 1,
     shareTotalPages: 1,
     logPage: 1,
-    logTotalPages: 1
+    logTotalPages: 1,
+    pendingRootPickerSignature: ''
 };
 const $ = id => document.getElementById(id);
 const savedTheme = localStorage.getItem('lan-theme-mode') || 'auto';
@@ -667,21 +668,31 @@ function delay(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+async function completeSharedRootRefresh(previousSignature) {
+    if (!state.pendingRootPickerSignature) return;
+    const previousIds = new Set(previousSignature.split('|').filter(Boolean));
+    const addedRoot = (state.config?.sharedRoots || []).find(root => !previousIds.has(root.id));
+    if (addedRoot) saveRootPermissionDefault(addedRoot.permission);
+    state.pendingRootPickerSignature = '';
+    await refreshFileManager('/');
+    status('共享路径已刷新。');
+}
+
 async function pollSharedRootRefresh(previousSignature) {
-    for (let attempt = 0; attempt < 8; attempt++) {
-        await delay(750);
+    state.pendingRootPickerSignature = previousSignature;
+    for (let attempt = 0; attempt < 180; attempt++) {
+        await delay(1000);
         await loadConfig();
         if (rootSignature() !== previousSignature) {
-            const previousIds = new Set(previousSignature.split('|').filter(Boolean));
-            const addedRoot = (state.config?.sharedRoots || []).find(root => !previousIds.has(root.id));
-            if (addedRoot) saveRootPermissionDefault(addedRoot.permission);
-            await refreshFileManager('/');
-            status('共享路径已刷新。');
+            await completeSharedRootRefresh(previousSignature);
             return;
         }
     }
 
-    status('没有检测到新的共享路径。如果已经完成选择，请点击刷新或重新打开管理页。', false);
+    state.pendingRootPickerSignature = '';
+    await loadConfig();
+    await refreshFileManager('/');
+    status('共享路径已刷新。如果刚才取消了选择，则不会新增路径。');
 }
 
 async function deleteRoot(id) {
@@ -758,6 +769,19 @@ function openRootFolderPicker() {
     status('正在打开权限选择和 Windows 文件夹选择器，选择完成后会自动添加共享路径。');
     pollSharedRootRefresh(previousSignature).catch(e => status(e.message, false));
 }
+
+window.addEventListener('focus', () => {
+    const previousSignature = state.pendingRootPickerSignature;
+    if (!previousSignature) return;
+    loadConfig()
+        .then(() => {
+            if (state.pendingRootPickerSignature && rootSignature() !== previousSignature) {
+                return completeSharedRootRefresh(previousSignature);
+            }
+            return null;
+        })
+        .catch(e => status(e.message, false));
+});
 
 function setupDropZone(id, onDrop) {
     const zone = $(id);

@@ -160,7 +160,7 @@ public static class DesktopLauncher
             throw new InvalidOperationException(body);
         }
 
-        ShowInfo("共享路径已添加。请回到管理页面刷新查看。");
+        ShowInfo("共享路径已添加，管理页面会自动刷新。");
     }
 
     private static Dictionary<string, string> ParseQuery(string query)
@@ -254,12 +254,7 @@ public static class DesktopLauncher
 
     private static List<string> NormalizeTargetPaths(IEnumerable<string> targetPaths)
     {
-        return targetPaths
-            .Where(path => !string.IsNullOrWhiteSpace(path))
-            .Select(path => path.Trim().Trim('"'))
-            .Select(path => Path.GetFullPath(path))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
+        return SharedRootSafety.NormalizeCommandLinePaths(targetPaths);
     }
 
     private static void QueueAndShareAfterExplorerBatch(IReadOnlyList<string> targetPaths)

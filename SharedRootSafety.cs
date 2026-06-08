@@ -6,11 +6,8 @@ namespace LanFileServer;
 public static class SharedRootSafety
 {
     private const string ProtectedRootMessage = "不要共享磁盘根目录、Windows、Program Files 或 ProgramData 等系统目录。请改为共享明确的业务文件夹。";
-    private const string ProtectedDirectShareMessage = "不要临时分享磁盘根目录、Windows、Program Files、ProgramData 等系统目录或其中的文件。请改为分享明确的业务文件。";
-    private const string ReparsePointMessage = "不要分享符号链接、快捷映射或其他重解析点。请直接分享真实文件夹或文件。";
-
     /// <summary>Normalizes user-entered Windows drive shorthand such as D\Share into D:\Share.</summary>
-    public static string NormalizeConfiguredPhysicalPath(string physicalPath)
+    public static string NormalizePhysicalPath(string physicalPath)
     {
         string trimmed = physicalPath.Trim().Trim('"');
         if (OperatingSystem.IsWindows() &&
@@ -24,27 +21,58 @@ public static class SharedRootSafety
         return Path.GetFullPath(trimmed);
     }
 
+    /// <summary>Normalizes a configured shared-root path into an absolute physical path.</summary>
+    public static string NormalizeConfiguredPhysicalPath(string physicalPath)
+    {
+        return NormalizePhysicalPath(physicalPath);
+    }
+
+    /// <summary>Normalizes command-line file arguments and rejoins paths that were split at spaces.</summary>
+    public static List<string> NormalizeCommandLinePaths(IEnumerable<string> rawPaths)
+    {
+        var parts = rawPaths
+            .Where(path => !string.IsNullOrWhiteSpace(path))
+            .Select(path => path.Trim().Trim('"'))
+            .Where(path => !string.IsNullOrWhiteSpace(path))
+            .ToList();
+
+        var paths = new List<string>();
+        for (int index = 0; index < parts.Count;)
+        {
+            string? matchedPath = null;
+            int nextIndex = index + 1;
+
+            for (int end = parts.Count; end > index; end--)
+            {
+                string candidate = string.Join(" ", parts.Skip(index).Take(end - index));
+                if (TryNormalizeExistingPath(candidate, out string normalized))
+                {
+                    matchedPath = normalized;
+                    nextIndex = end;
+                    break;
+                }
+            }
+
+            if (matchedPath == null)
+            {
+                matchedPath = NormalizePhysicalPath(parts[index]);
+            }
+
+            paths.Add(matchedPath);
+            index = nextIndex;
+        }
+
+        return paths
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
     /// <summary>Throws when a shared root points at a protected system area.</summary>
     public static void EnsureSharedRootAllowed(string physicalPath)
     {
         if (IsProtectedSharedRoot(physicalPath))
         {
             throw new InvalidOperationException(ProtectedRootMessage);
-        }
-    }
-
-    /// <summary>Throws when a direct temporary-share path points at protected or redirected storage.</summary>
-    public static void EnsureDirectSharePathAllowed(string physicalPath)
-    {
-        string fullPath = Path.GetFullPath(physicalPath);
-        if (IsProtectedSharedRoot(fullPath))
-        {
-            throw new InvalidOperationException(ProtectedDirectShareMessage);
-        }
-
-        if (IsReparsePoint(fullPath))
-        {
-            throw new InvalidOperationException(ReparsePointMessage);
         }
     }
 
@@ -99,15 +127,18 @@ public static class SharedRootSafety
             .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
     }
 
-    private static bool IsReparsePoint(string path)
+    private static bool TryNormalizeExistingPath(string path, out string normalized)
     {
         try
         {
-            return File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint);
+            normalized = NormalizePhysicalPath(path);
+            return File.Exists(normalized) || Directory.Exists(normalized);
         }
         catch
         {
+            normalized = "";
             return false;
         }
     }
+
 }

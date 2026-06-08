@@ -7,8 +7,6 @@ namespace LanFileServer;
 /// </summary>
 public sealed class ServerStore
 {
-    private const int MaxDirectTempShareItems = 100;
-
     private readonly object _sync = new();
     private readonly JsonSerializerOptions _jsonOptions = new()
     {
@@ -484,28 +482,13 @@ public sealed class ServerStore
     {
         var fullPaths = physicalPaths
             .Where(path => !string.IsNullOrWhiteSpace(path))
-            .Select(path => Path.GetFullPath(path.Trim()))
+            .Select(SharedRootSafety.NormalizePhysicalPath)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
 
         if (fullPaths.Count == 0)
         {
             throw new InvalidOperationException("临时分享至少需要选择一个文件或文件夹");
-        }
-
-        if (fullPaths.Count > MaxDirectTempShareItems)
-        {
-            throw new InvalidOperationException($"一次临时分享最多支持 {MaxDirectTempShareItems} 个项目");
-        }
-
-        foreach (string fullPath in fullPaths)
-        {
-            if (!File.Exists(fullPath) && !Directory.Exists(fullPath))
-            {
-                throw new FileNotFoundException("要分享的文件或文件夹不存在", fullPath);
-            }
-
-            SharedRootSafety.EnsureDirectSharePathAllowed(fullPath);
         }
 
         int ttl = Math.Clamp(ttlMinutes ?? 30, 1, 24 * 60);
@@ -554,6 +537,20 @@ public sealed class ServerStore
     private static string DirectShareItemPath(string fullPath, int index, int totalCount)
     {
         string name = Path.GetFileName(fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            name = (Path.GetPathRoot(fullPath) ?? fullPath)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                .Replace(Path.DirectorySeparatorChar, '-')
+                .Replace(Path.AltDirectorySeparatorChar, '-')
+                .Replace(":", "", StringComparison.Ordinal);
+        }
+
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            name = "direct-path";
+        }
+
         return totalCount == 1 ? name : $"{index + 1:D2}-{name}";
     }
 
@@ -575,11 +572,7 @@ public sealed class ServerStore
             }
 
             SharedRootSafety.EnsureSharedRootAllowed(root.PhysicalPath);
-            string fullPath = FileAccessHelpers.SafePath(root.PhysicalPath, item.Path);
-            if (!File.Exists(fullPath) && !Directory.Exists(fullPath))
-            {
-                throw new FileNotFoundException("要分享的文件或文件夹不存在", fullPath);
-            }
+            _ = FileAccessHelpers.SafePath(root.PhysicalPath, item.Path);
         }
     }
 

@@ -103,6 +103,32 @@ public sealed class CoreBehaviorTests
     }
 
     [Fact]
+    public void SharedRootSafety_RejoinsCommandLinePathSplitAtSpaces()
+    {
+        string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+
+        try
+        {
+            Directory.CreateDirectory(tempDirectory);
+            string spacedFile = Path.Combine(tempDirectory, "customer result final.txt");
+            File.WriteAllText(spacedFile, "result");
+
+            string[] splitArguments = spacedFile.Split(' ');
+            List<string> paths = SharedRootSafety.NormalizeCommandLinePaths(splitArguments);
+
+            string path = Assert.Single(paths);
+            Assert.Equal(Path.GetFullPath(spacedFile), path);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDirectory))
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
     public void ServerStore_CreatesOneDirectTempShareForMultiplePaths()
     {
         string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
@@ -127,6 +153,40 @@ public sealed class CoreBehaviorTests
             Assert.All(share.Items, item => Assert.Equal("direct", item.RootId));
             Assert.All(share.Items, item => Assert.False(string.IsNullOrWhiteSpace(item.PhysicalPath)));
             Assert.Equal(2, share.Items.Select(item => item.Path).Distinct(StringComparer.OrdinalIgnoreCase).Count());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", previousOverride);
+
+            if (Directory.Exists(tempDirectory))
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void ServerStore_CreatesOneDirectTempShareForPathWithSpaces()
+    {
+        string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+        string configDirectory = Path.Combine(tempDirectory, "config");
+        string dataDirectory = Path.Combine(tempDirectory, "data");
+        string? previousOverride = Environment.GetEnvironmentVariable("LANFILESERVER_CONFIG_DIR");
+
+        try
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", configDirectory);
+            Directory.CreateDirectory(dataDirectory);
+            string spacedFile = Path.Combine(dataDirectory, "customer result final.txt");
+            File.WriteAllText(spacedFile, "result");
+
+            var store = new ServerStore(AppContext.BaseDirectory);
+            TempShare share = store.CreateTempShareForPaths(new[] { spacedFile }, null, 30);
+
+            FileSelection item = Assert.Single(share.Items);
+            Assert.Equal("direct", item.RootId);
+            Assert.Equal("customer result final.txt", item.Path);
+            Assert.Equal(Path.GetFullPath(spacedFile), item.PhysicalPath);
         }
         finally
         {
@@ -179,6 +239,41 @@ public sealed class CoreBehaviorTests
     }
 
     [Fact]
+    public void ServerStore_CreateDirectTempShareNormalizesWindowsDriveShorthand()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+        string configDirectory = Path.Combine(tempDirectory, "config");
+        string dataDirectory = Path.Combine(tempDirectory, "data");
+        string? previousOverride = Environment.GetEnvironmentVariable("LANFILESERVER_CONFIG_DIR");
+
+        try
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", configDirectory);
+
+            string shorthandPath = dataDirectory.Remove(1, 1);
+            var store = new ServerStore(AppContext.BaseDirectory);
+            TempShare share = store.CreateTempShareForPaths(new[] { shorthandPath }, null, 30);
+
+            FileSelection item = Assert.Single(share.Items);
+            Assert.Equal(Path.GetFullPath(dataDirectory), item.PhysicalPath);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", previousOverride);
+
+            if (Directory.Exists(tempDirectory))
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
     public void ServerStore_AddRootRejectsDriveRoot()
     {
         if (!OperatingSystem.IsWindows())
@@ -214,7 +309,7 @@ public sealed class CoreBehaviorTests
     }
 
     [Fact]
-    public void ServerStore_CreateDirectTempShareRejectsDriveRoot()
+    public void ServerStore_CreateDirectTempShareAllowsDriveRoot()
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -230,7 +325,11 @@ public sealed class CoreBehaviorTests
             string driveRoot = Path.GetPathRoot(tempDirectory) ?? "C:\\";
             var store = new ServerStore(AppContext.BaseDirectory);
 
-            Assert.Throws<InvalidOperationException>(() => store.CreateTempShareForPaths(new[] { driveRoot }, null, 30));
+            TempShare share = store.CreateTempShareForPaths(new[] { driveRoot }, null, 30);
+
+            FileSelection item = Assert.Single(share.Items);
+            Assert.Equal("direct", item.RootId);
+            Assert.Equal(Path.GetFullPath(driveRoot), item.PhysicalPath);
         }
         finally
         {
@@ -244,7 +343,7 @@ public sealed class CoreBehaviorTests
     }
 
     [Fact]
-    public void ServerStore_CreateDirectTempShareRejectsOversizedBatch()
+    public void ServerStore_CreateDirectTempShareAllowsLargeBatch()
     {
         string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
         string configDirectory = Path.Combine(tempDirectory, "config");
@@ -267,7 +366,10 @@ public sealed class CoreBehaviorTests
 
             var store = new ServerStore(AppContext.BaseDirectory);
 
-            Assert.Throws<InvalidOperationException>(() => store.CreateTempShareForPaths(paths, null, 30));
+            TempShare share = store.CreateTempShareForPaths(paths, null, 30);
+
+            Assert.Equal(101, share.Items.Count);
+            Assert.Equal("临时分享 101 个项目", share.Name);
         }
         finally
         {
