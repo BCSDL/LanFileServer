@@ -127,6 +127,15 @@ public sealed class PairTicket
 
     /// <summary>UTC time when the ticket expires.</summary>
     public DateTime ExpiresAt { get; set; } = DateTime.UtcNow.AddMinutes(2);
+
+    /// <summary>Pairing request that claimed this ticket, if any.</summary>
+    public string? ClaimedRequestId { get; set; }
+
+    /// <summary>Client id that claimed this ticket, if any.</summary>
+    public string? ClaimedClientId { get; set; }
+
+    /// <summary>UTC time when the ticket was first claimed.</summary>
+    public DateTime? ClaimedAt { get; set; }
 }
 
 /// <summary>A client request waiting for the server user to approve or deny pairing.</summary>
@@ -208,6 +217,9 @@ public sealed class TempShare
 
     /// <summary>Number of successful download operations.</summary>
     public int DownloadCount { get; set; }
+
+    /// <summary>Maximum number of successful download operations allowed before the link stops working.</summary>
+    public int MaxDownloads { get; set; } = 3;
 
     /// <summary>Whether the share has been manually revoked.</summary>
     public bool Revoked { get; set; }
@@ -380,6 +392,9 @@ public sealed class TempShareCreateRequest
     /// <summary>Link lifetime in minutes.</summary>
     public int? TtlMinutes { get; set; }
 
+    /// <summary>Maximum successful download operations before the link expires by use count.</summary>
+    public int? MaxDownloads { get; set; }
+
     /// <summary>Selected shared-root files or folders to expose.</summary>
     public List<FileSelection> Items { get; set; } = new();
 }
@@ -398,6 +413,9 @@ public sealed class TempSharePathRequest
 
     /// <summary>Link lifetime in minutes.</summary>
     public int? TtlMinutes { get; set; }
+
+    /// <summary>Maximum successful download operations before the link expires by use count.</summary>
+    public int? MaxDownloads { get; set; }
 }
 
 /// <summary>Generic paged result used by admin list APIs.</summary>

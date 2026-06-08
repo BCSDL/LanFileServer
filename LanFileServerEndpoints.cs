@@ -92,6 +92,7 @@ public static class LanFileServerEndpoints
                     x.CreatedAt,
                     x.ExpiresAt,
                     x.DownloadCount,
+                    x.MaxDownloads,
                     x.Revoked,
                     url = TempShareUrl(baseUrl, x)
                 }),
@@ -707,6 +708,9 @@ public static class LanFileServerEndpoints
                     share.CreatedAt,
                     share.ExpiresAt,
                     share.DownloadCount,
+                    share.MaxDownloads,
+                    remainingDownloads = RemainingDownloads(share),
+                    limitReached = share.MaxDownloads > 0 && share.DownloadCount >= share.MaxDownloads,
                     share.Revoked,
                     url = TempShareUrl(baseUrl, share),
                     pathText = TempSharePathText(share)
@@ -733,6 +737,7 @@ public static class LanFileServerEndpoints
                     share.Name,
                     share.Items,
                     share.ExpiresAt,
+                    share.MaxDownloads,
                     url,
                     qrDataUrl = QrCodeHelpers.ToDataUrl(url)
                 });
@@ -770,7 +775,7 @@ public static class LanFileServerEndpoints
 
             try
             {
-                var share = store.CreateTempShareForPaths(paths, create.Name, create.TtlMinutes, auth);
+                var share = store.CreateTempShareForPaths(paths, create.Name, create.TtlMinutes, auth, create.MaxDownloads);
                 string url = TempShareUrl(LocalBaseUrl(store.Port), share);
                 return Results.Ok(new
                 {
@@ -778,6 +783,7 @@ public static class LanFileServerEndpoints
                     share.Name,
                     share.Items,
                     share.ExpiresAt,
+                    share.MaxDownloads,
                     url,
                     qrDataUrl = QrCodeHelpers.ToDataUrl(url)
                 });
@@ -806,7 +812,7 @@ public static class LanFileServerEndpoints
             var share = store.GetTempShare(id, key);
             if (share == null)
             {
-                return Results.NotFound("临时分享不存在、已撤销或已过期");
+                return Results.NotFound("临时分享不存在、已撤销、已过期或下载次数已用尽");
             }
 
             return Results.Content(HtmlPages.TempShare(share), "text/html; charset=utf-8");
@@ -817,7 +823,7 @@ public static class LanFileServerEndpoints
             var share = store.GetTempShare(id, key);
             if (share == null)
             {
-                return Results.NotFound("临时分享不存在、已撤销或已过期");
+                return Results.NotFound("临时分享不存在、已撤销、已过期或下载次数已用尽");
             }
 
             var memoryStream = new MemoryStream();
@@ -837,7 +843,12 @@ public static class LanFileServerEndpoints
             }
 
             memoryStream.Position = 0;
-            store.IncrementTempShareDownload(id);
+            if (!store.TryRecordTempShareDownload(id))
+            {
+                memoryStream.Dispose();
+                return Results.BadRequest("下载次数已用尽");
+            }
+
             string zipName = $"{SafeFileName(share.Name)}-{DateTime.Now:yyyyMMddHHmmss}.zip";
             return Results.File(memoryStream, "application/zip", zipName);
         });
@@ -847,7 +858,7 @@ public static class LanFileServerEndpoints
             var share = store.GetTempShare(id, key);
             if (share == null)
             {
-                return Results.NotFound("临时分享不存在、已撤销或已过期");
+                return Results.NotFound("临时分享不存在、已撤销、已过期或下载次数已用尽");
             }
 
             var item = share.Items.FirstOrDefault(x =>
@@ -884,7 +895,11 @@ public static class LanFileServerEndpoints
 
             if (File.Exists(fullPath))
             {
-                store.IncrementTempShareDownload(id);
+                if (!store.TryRecordTempShareDownload(id))
+                {
+                    return Results.BadRequest("下载次数已用尽");
+                }
+
                 return FileAccessHelpers.FileResult(fullPath, download: true);
             }
 
@@ -914,7 +929,12 @@ public static class LanFileServerEndpoints
             }
 
             memoryStream.Position = 0;
-            store.IncrementTempShareDownload(id);
+            if (!store.TryRecordTempShareDownload(id))
+            {
+                memoryStream.Dispose();
+                return Results.BadRequest("下载次数已用尽");
+            }
+
             string zipName = root == null
                 ? $"{Path.GetFileName(fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))}-{DateTime.Now:yyyyMMddHHmmss}.zip"
                 : $"{root.Name}-{DateTime.Now:yyyyMMddHHmmss}.zip";
@@ -1060,6 +1080,13 @@ public static class LanFileServerEndpoints
             string.IsNullOrWhiteSpace(item.PhysicalPath)
                 ? $"{item.RootId}:{item.Path}"
                 : item.PhysicalPath));
+    }
+
+    private static int RemainingDownloads(TempShare share)
+    {
+        return share.MaxDownloads <= 0
+            ? int.MaxValue
+            : Math.Max(share.MaxDownloads - share.DownloadCount, 0);
     }
 
     private static FileItem ToSharedRootFileItem(SharedRoot root)

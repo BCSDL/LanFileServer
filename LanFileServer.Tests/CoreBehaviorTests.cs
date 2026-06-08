@@ -41,6 +41,50 @@ public sealed class CoreBehaviorTests
     }
 
     [Fact]
+    public void ServerStore_PairTicketAllowsOnlyOneClientRequest()
+    {
+        string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+        string? previousOverride = Environment.GetEnvironmentVariable("LANFILESERVER_CONFIG_DIR");
+
+        try
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", tempDirectory);
+            var store = new ServerStore(AppContext.BaseDirectory);
+            PairTicket ticket = store.CreatePairTicket(TimeSpan.FromMinutes(2));
+
+            PendingPairRequest first = store.CreatePairRequest(new PairRequest
+            {
+                PairCode = ticket.PairCode,
+                ClientId = "client-a",
+                ClientName = "Client A"
+            });
+            PendingPairRequest retry = store.CreatePairRequest(new PairRequest
+            {
+                PairCode = ticket.PairCode,
+                ClientId = "client-a",
+                ClientName = "Client A"
+            });
+
+            Assert.Equal(first.RequestId, retry.RequestId);
+            Assert.Throws<InvalidOperationException>(() => store.CreatePairRequest(new PairRequest
+            {
+                PairCode = ticket.PairCode,
+                ClientId = "client-b",
+                ClientName = "Client B"
+            }));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", previousOverride);
+
+            if (Directory.Exists(tempDirectory))
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
     public void FileAccessHelpers_SafePathBlocksTraversalOutsideRoot()
     {
         string root = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
@@ -150,6 +194,7 @@ public sealed class CoreBehaviorTests
 
             Assert.Equal(2, share.Items.Count);
             Assert.Equal("临时分享 2 个项目", share.Name);
+            Assert.Equal(3, share.MaxDownloads);
             Assert.All(share.Items, item => Assert.Equal("direct", item.RootId));
             Assert.All(share.Items, item => Assert.False(string.IsNullOrWhiteSpace(item.PhysicalPath)));
             Assert.Equal(2, share.Items.Select(item => item.Path).Distinct(StringComparer.OrdinalIgnoreCase).Count());
@@ -187,6 +232,40 @@ public sealed class CoreBehaviorTests
             Assert.Equal("direct", item.RootId);
             Assert.Equal("customer result final.txt", item.Path);
             Assert.Equal(Path.GetFullPath(spacedFile), item.PhysicalPath);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", previousOverride);
+
+            if (Directory.Exists(tempDirectory))
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void ServerStore_TempShareStopsAfterMaxDownloads()
+    {
+        string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+        string configDirectory = Path.Combine(tempDirectory, "config");
+        string dataDirectory = Path.Combine(tempDirectory, "data");
+        string? previousOverride = Environment.GetEnvironmentVariable("LANFILESERVER_CONFIG_DIR");
+
+        try
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", configDirectory);
+            Directory.CreateDirectory(dataDirectory);
+            string file = Path.Combine(dataDirectory, "result.txt");
+            File.WriteAllText(file, "result");
+
+            var store = new ServerStore(AppContext.BaseDirectory);
+            TempShare share = store.CreateTempShareForPaths(new[] { file }, null, 10, maxDownloads: 1);
+
+            Assert.NotNull(store.GetTempShare(share.Id, share.Key));
+            Assert.True(store.TryRecordTempShareDownload(share.Id));
+            Assert.Null(store.GetTempShare(share.Id, share.Key));
+            Assert.False(store.TryRecordTempShareDownload(share.Id));
         }
         finally
         {

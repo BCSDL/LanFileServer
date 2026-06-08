@@ -7,6 +7,8 @@ namespace LanFileServer;
 /// </summary>
 public sealed class ServerStore
 {
+    private const int DefaultTempShareTtlMinutes = 10;
+
     private readonly object _sync = new();
     private readonly JsonSerializerOptions _jsonOptions = new()
     {
@@ -241,6 +243,7 @@ public sealed class ServerStore
 
         lock (_sync)
         {
+            _pairTickets.RemoveAll(x => string.IsNullOrWhiteSpace(x.ClaimedRequestId));
             _pairTickets.Add(ticket);
         }
 
@@ -271,6 +274,20 @@ public sealed class ServerStore
                 throw new InvalidOperationException("配对码不存在或已过期");
             }
 
+            if (!string.IsNullOrWhiteSpace(ticket.ClaimedRequestId))
+            {
+                var existingPending = _pairRequests.FirstOrDefault(x =>
+                    string.Equals(x.RequestId, ticket.ClaimedRequestId, StringComparison.OrdinalIgnoreCase));
+
+                if (existingPending != null &&
+                    string.Equals(existingPending.ClientId, clientId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return existingPending;
+                }
+
+                throw new InvalidOperationException("配对二维码已被使用，请重新生成二维码");
+            }
+
             var pending = new PendingPairRequest
             {
                 RequestId = SecurityHelpers.NewId("request", 7),
@@ -282,6 +299,9 @@ public sealed class ServerStore
                 ExpiresAt = ticket.ExpiresAt
             };
 
+            ticket.ClaimedRequestId = pending.RequestId;
+            ticket.ClaimedClientId = pending.ClientId;
+            ticket.ClaimedAt = DateTime.UtcNow;
             _pairRequests.Add(pending);
             return pending;
         }
@@ -357,6 +377,7 @@ public sealed class ServerStore
             pending.Permission = normalizedPermission;
             pending.IssuedToken = token;
             pending.Status = PairStatuses.Approved;
+            CompletePairTicketLocked(pending.TicketId);
             SaveLocked();
             return pending;
         }
@@ -377,6 +398,7 @@ public sealed class ServerStore
             }
 
             pending.Status = PairStatuses.Denied;
+            CompletePairTicketLocked(pending.TicketId);
             return pending;
         }
     }
@@ -449,7 +471,7 @@ public sealed class ServerStore
 
         ValidateSelections(items);
 
-        int ttl = Math.Clamp(request.TtlMinutes ?? 30, 1, 24 * 60);
+        int ttl = Math.Clamp(request.TtlMinutes ?? DefaultTempShareTtlMinutes, 1, 24 * 60);
         var share = new TempShare
         {
             Id = SecurityHelpers.NewId("share", 6),
@@ -459,7 +481,8 @@ public sealed class ServerStore
             CreatorId = creator?.ActorId ?? "admin",
             CreatorName = creator?.ActorName ?? "Windows 管理员",
             CreatedAt = DateTime.UtcNow,
-            ExpiresAt = DateTime.UtcNow.AddMinutes(ttl)
+            ExpiresAt = DateTime.UtcNow.AddMinutes(ttl),
+            MaxDownloads = NormalizeMaxDownloads(request.MaxDownloads, items.Count)
         };
 
         lock (_sync)
@@ -472,13 +495,13 @@ public sealed class ServerStore
     }
 
     /// <summary>Creates a temporary share for an arbitrary Explorer right-click path.</summary>
-    public TempShare CreateTempShareForPath(string physicalPath, string? name, int? ttlMinutes, AuthContext? creator = null)
+    public TempShare CreateTempShareForPath(string physicalPath, string? name, int? ttlMinutes, AuthContext? creator = null, int? maxDownloads = null)
     {
-        return CreateTempShareForPaths(new[] { physicalPath }, name, ttlMinutes, creator);
+        return CreateTempShareForPaths(new[] { physicalPath }, name, ttlMinutes, creator, maxDownloads);
     }
 
     /// <summary>Creates a temporary share for one or more arbitrary Explorer right-click paths.</summary>
-    public TempShare CreateTempShareForPaths(IEnumerable<string> physicalPaths, string? name, int? ttlMinutes, AuthContext? creator = null)
+    public TempShare CreateTempShareForPaths(IEnumerable<string> physicalPaths, string? name, int? ttlMinutes, AuthContext? creator = null, int? maxDownloads = null)
     {
         var fullPaths = physicalPaths
             .Where(path => !string.IsNullOrWhiteSpace(path))
@@ -491,7 +514,7 @@ public sealed class ServerStore
             throw new InvalidOperationException("临时分享至少需要选择一个文件或文件夹");
         }
 
-        int ttl = Math.Clamp(ttlMinutes ?? 30, 1, 24 * 60);
+        int ttl = Math.Clamp(ttlMinutes ?? DefaultTempShareTtlMinutes, 1, 24 * 60);
         string displayName = string.IsNullOrWhiteSpace(name)
             ? DefaultTempShareName(fullPaths)
             : name.Trim();
@@ -505,6 +528,7 @@ public sealed class ServerStore
             CreatorName = creator?.ActorName ?? "Windows 管理员",
             CreatedAt = DateTime.UtcNow,
             ExpiresAt = DateTime.UtcNow.AddMinutes(ttl),
+            MaxDownloads = NormalizeMaxDownloads(maxDownloads, fullPaths.Count),
             Items = fullPaths.Select((fullPath, index) =>
                 new FileSelection
                 {
@@ -554,6 +578,23 @@ public sealed class ServerStore
         return totalCount == 1 ? name : $"{index + 1:D2}-{name}";
     }
 
+    private static int NormalizeMaxDownloads(int? maxDownloads, int itemCount)
+    {
+        int defaultCount = Math.Max(3, itemCount);
+        return Math.Clamp(maxDownloads ?? defaultCount, 1, 1000);
+    }
+
+    private static bool HasDownloadQuota(TempShare share)
+    {
+        return share.MaxDownloads <= 0 || share.DownloadCount < share.MaxDownloads;
+    }
+
+    private void CompletePairTicketLocked(string ticketId)
+    {
+        _pairTickets.RemoveAll(x =>
+            string.Equals(x.TicketId, ticketId, StringComparison.OrdinalIgnoreCase));
+    }
+
     private void ValidateSelections(IEnumerable<FileSelection> items)
     {
         List<SharedRoot> roots;
@@ -595,7 +636,10 @@ public sealed class ServerStore
             var share = _config.TempShares.FirstOrDefault(x =>
                 string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase));
 
-            if (share == null || share.Revoked || share.ExpiresAt <= DateTime.UtcNow)
+            if (share == null ||
+                share.Revoked ||
+                share.ExpiresAt <= DateTime.UtcNow ||
+                !HasDownloadQuota(share))
             {
                 return null;
             }
@@ -627,18 +671,24 @@ public sealed class ServerStore
         }
     }
 
-    /// <summary>Increments the download counter for a temporary share.</summary>
-    public void IncrementTempShareDownload(string id)
+    /// <summary>Records one successful temporary-share download when the link still has remaining quota.</summary>
+    public bool TryRecordTempShareDownload(string id)
     {
         lock (_sync)
         {
             var share = _config.TempShares.FirstOrDefault(x =>
                 string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase));
-            if (share != null)
+            if (share == null ||
+                share.Revoked ||
+                share.ExpiresAt <= DateTime.UtcNow ||
+                !HasDownloadQuota(share))
             {
-                share.DownloadCount += 1;
-                SaveLocked();
+                return false;
             }
+
+            share.DownloadCount += 1;
+            SaveLocked();
+            return true;
         }
     }
 
@@ -725,6 +775,15 @@ public sealed class ServerStore
         config.Clients ??= new List<AuthorizedClient>();
         config.TempShares ??= new List<TempShare>();
         config.AccessLogs ??= new List<AccessLogEntry>();
+
+        foreach (var share in config.TempShares)
+        {
+            share.Items ??= new List<FileSelection>();
+            if (share.MaxDownloads <= 0)
+            {
+                share.MaxDownloads = NormalizeMaxDownloads(null, share.Items.Count);
+            }
+        }
     }
 
     private void CleanupExpiredPairs()

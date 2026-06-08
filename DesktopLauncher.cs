@@ -219,7 +219,8 @@ public static class DesktopLauncher
                 Path = targetPaths[0],
                 Paths = targetPaths.ToList(),
                 Name = ShareName(targetPaths),
-                TtlMinutes = 30
+                TtlMinutes = 10,
+                MaxDownloads = Math.Max(3, targetPaths.Count)
             };
 
             using var message = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{store.Port}/api/admin/temp-shares/path")

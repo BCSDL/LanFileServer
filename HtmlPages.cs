@@ -56,6 +56,7 @@ public static class HtmlPages
         string downloadAll = share.Items.Count > 1
             ? $"""<a class="download-all" href="/share/{Uri.EscapeDataString(share.Id)}/download-all?key={Uri.EscapeDataString(share.Key)}">全部打包下载</a>"""
             : "";
+        int remainingDownloads = Math.Max(share.MaxDownloads - share.DownloadCount, 0);
 
         return $$"""
 <!DOCTYPE html>
@@ -81,6 +82,7 @@ public static class HtmlPages
     <main>
         <h1>{{HtmlEncoder.Default.Encode(share.Name)}}</h1>
         <p class="muted">此链接将在 {{share.ExpiresAt.ToLocalTime():yyyy-MM-dd HH:mm:ss}} 过期。</p>
+        <p class="muted">剩余下载次数：{{remainingDownloads}} / {{share.MaxDownloads}}</p>
         {{downloadAll}}
         <ul>
             {{rows}}
@@ -281,6 +283,8 @@ public static class HtmlPages
             <button id="zip" disabled>下载所选</button>
             <button id="temp-share" disabled>生成临时分享二维码</button>
             <button id="delete" class="danger" disabled>删除所选</button>
+            <input id="temp-share-ttl" type="number" min="1" max="1440" placeholder="有效期分钟，默认10">
+            <input id="temp-share-max-downloads" type="number" min="1" max="1000" placeholder="最大下载次数">
             <input id="file-input" type="file" multiple hidden>
             <input id="folder-input" type="file" webkitdirectory multiple hidden>
         </div>
@@ -330,7 +334,7 @@ public static class HtmlPages
             </div>
             <div class="table-wrap compact-table share-table-wrap">
                 <table>
-                    <thead><tr><th>名称</th><th style="width:130px">过期</th><th style="width:90px">次数</th><th style="width:120px">创建者</th><th style="width:120px">操作</th></tr></thead>
+                    <thead><tr><th>名称</th><th style="width:130px">过期</th><th style="width:90px">下载</th><th style="width:120px">创建者</th><th style="width:120px">操作</th></tr></thead>
                     <tbody id="temp-shares"></tbody>
                 </table>
             </div>
@@ -550,7 +554,10 @@ function renderTempShares(items, result) {
         const tr = document.createElement('tr');
         const shareName = escapeHtml(s.name);
         const pathText = escapeHtml(s.pathText || '');
-        tr.innerHTML = `<td><a class="share-title" href="${escapeHtml(s.url)}" target="_blank" title="${shareName}">${shareName}</a><span class="muted">${s.revoked ? '已撤销' : escapeHtml(s.id)}</span><span class="muted share-path" title="${pathText}">${pathText}</span></td><td>${fmtTime(s.expiresAt)}</td><td>${s.downloadCount}</td><td>${escapeHtml(s.creatorName || s.creatorId || '-')}</td><td><button class="danger" data-id="${escapeHtml(s.id)}">撤销</button></td>`;
+        const maxDownloads = Number(s.maxDownloads || 0);
+        const downloadText = maxDownloads > 0 ? `${s.downloadCount}/${maxDownloads}` : `${s.downloadCount}`;
+        const stateText = s.revoked ? '已撤销' : s.limitReached ? '次数用尽' : escapeHtml(s.id);
+        tr.innerHTML = `<td><a class="share-title" href="${escapeHtml(s.url)}" target="_blank" title="${shareName}">${shareName}</a><span class="muted">${stateText}</span><span class="muted share-path" title="${pathText}">${pathText}</span></td><td>${fmtTime(s.expiresAt)}</td><td>${downloadText}</td><td>${escapeHtml(s.creatorName || s.creatorId || '-')}</td><td><button class="danger" data-id="${escapeHtml(s.id)}">撤销</button></td>`;
         tr.querySelector('button').onclick = () => revokeTempShare(s.id);
         $('temp-shares').appendChild(tr);
     }
@@ -904,7 +911,17 @@ $('delete').onclick = async () => {
 
 $('temp-share').onclick = async () => {
     try {
-        const result = await api('/api/admin/temp-shares', { method: 'POST', headers: headers(true), body: JSON.stringify({ name: '临时结果分享', ttlMinutes: 30, items: selectedItems() }) });
+        const items = selectedItems();
+        const body = {
+            name: '临时结果分享',
+            ttlMinutes: Number($('temp-share-ttl').value) || 10,
+            items
+        };
+        const maxDownloads = Number($('temp-share-max-downloads').value);
+        if (Number.isFinite(maxDownloads) && maxDownloads > 0) {
+            body.maxDownloads = maxDownloads;
+        }
+        const result = await api('/api/admin/temp-shares', { method: 'POST', headers: headers(true), body: JSON.stringify(body) });
         $('share-result').innerHTML = `<p><a href="${escapeHtml(result.url)}" target="_blank">${escapeHtml(result.url)}</a></p><img class="qr" src="${escapeHtml(result.qrDataUrl)}" alt="临时分享二维码">`;
         state.sharePage = 1;
         await loadTempShares();
