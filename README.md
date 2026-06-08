@@ -17,6 +17,7 @@ LanFileServer.Publish.cmd
 ```
 
 发布后以管理员身份运行 `LanFileServer.Setup.cmd`，即可安装 Windows 服务、开机自启动、资源管理器右键菜单和本地文件夹选择协议。
-已经安装过的电脑可以直接再次运行 `LanFileServer.Setup.cmd` 来升级覆盖，不需要先卸载。
+安装器也会添加 Windows 防火墙入站规则，允许本地子网访问服务端端口。
+已经安装过的电脑可以直接再次运行 `LanFileServer.Setup.cmd` 来升级覆盖；安装器会先移除旧服务和旧注册项，再重建服务，不需要先手动卸载。
 
 更多维护说明见 `docs/MAINTENANCE.md`。

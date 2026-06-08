@@ -9,6 +9,9 @@ namespace LanFileServer;
 /// </summary>
 public static class WindowsIntegration
 {
+    private const string FirewallHttpRuleName = "LanFileServer HTTP";
+    private const string FirewallDiscoveryRuleName = "LanFileServer Discovery UDP";
+
     /// <summary>Indicates whether the current runtime is Windows.</summary>
     public static bool IsWindows => OperatingSystem.IsWindows();
 
@@ -54,6 +57,7 @@ public static class WindowsIntegration
 
         Directory.CreateDirectory(AppPaths.ConfigDirectory);
 
+        var store = new ServerStore(AppContext.BaseDirectory);
         string exe = AppPaths.CurrentExePath;
         string binPath = $"\"{exe}\" --service";
 
@@ -69,6 +73,7 @@ public static class WindowsIntegration
         }
 
         RunSc("description", AppPaths.ServiceName, "局域网多设备安全文件访问后端服务");
+        RegisterFirewallRules(exe, store.Port);
         RegisterContextMenu(exe);
         RegisterUrlProtocol(exe);
         RunSc("start", AppPaths.ServiceName);
@@ -87,6 +92,7 @@ public static class WindowsIntegration
         RunSc("delete", AppPaths.ServiceName);
         UnregisterContextMenu();
         UnregisterUrlProtocol();
+        UnregisterFirewallRules();
     }
 
     /// <summary>Checks whether the LanFileServer Windows service is registered.</summary>
@@ -134,6 +140,65 @@ public static class WindowsIntegration
         }
     }
 
+    private static int RunNetsh(params string[] args)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "netsh.exe",
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+
+            foreach (string arg in args)
+            {
+                psi.ArgumentList.Add(arg);
+            }
+
+            using var process = Process.Start(psi);
+            process?.WaitForExit(8000);
+            return process?.ExitCode ?? 1;
+        }
+        catch
+        {
+            return 1;
+        }
+    }
+
+    private static void RegisterFirewallRules(string exe, int port)
+    {
+        UnregisterFirewallRules();
+        RunNetsh(
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            $"name={FirewallHttpRuleName}",
+            "dir=in",
+            "action=allow",
+            $"program={exe}",
+            "enable=yes",
+            "profile=any",
+            "protocol=TCP",
+            $"localport={port}",
+            "remoteip=localsubnet");
+        RunNetsh(
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            $"name={FirewallDiscoveryRuleName}",
+            "dir=in",
+            "action=allow",
+            $"program={exe}",
+            "enable=yes",
+            "profile=any",
+            "protocol=UDP",
+            $"localport={DiscoveryBroadcastService.BroadcastPort}",
+            "remoteip=localsubnet");
+    }
+
     private static void RegisterContextMenu(string exe)
     {
         RegisterContextMenuKey(@"Software\Classes\*\shell\LanFileServerTempShare", exe);
@@ -172,5 +237,12 @@ public static class WindowsIntegration
     private static void UnregisterUrlProtocol()
     {
         Registry.LocalMachine.DeleteSubKeyTree(@"Software\Classes\lanfileserver", throwOnMissingSubKey: false);
+    }
+
+    private static void UnregisterFirewallRules()
+    {
+        RunNetsh("advfirewall", "firewall", "delete", "rule", $"name={FirewallHttpRuleName}");
+        RunNetsh("advfirewall", "firewall", "delete", "rule", $"name={FirewallDiscoveryRuleName}");
+        RunNetsh("advfirewall", "firewall", "delete", "rule", "name=LanFileServer");
     }
 }

@@ -3,7 +3,7 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSCommandPath)
 $project = Join-Path $repoRoot "LanFileServer.csproj"
 $testProject = Join-Path $repoRoot "LanFileServer.Tests\LanFileServer.Tests.csproj"
-$publishCheck = Join-Path $repoRoot "publish-check"
+$publishCheck = Join-Path ([IO.Path]::GetTempPath()) ("LanFileServer-publish-check-" + [Guid]::NewGuid().ToString("N"))
 
 function Step($name) {
     Write-Host ""
@@ -110,5 +110,9 @@ try {
     Write-Host "Local CI completed successfully."
 }
 finally {
+    if ($publishCheck -and (Test-Path -LiteralPath $publishCheck)) {
+        Remove-Item -LiteralPath $publishCheck -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
     Pop-Location
 }

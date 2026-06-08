@@ -58,15 +58,38 @@ function Get-ServiceState {
     }
 
     foreach ($line in $output) {
-        if ($line -match "STATE\s+:\s+\d+\s+(\S+)") {
-            return $Matches[1]
+        if ($line -match "STATE\s+:\s+(\d+)") {
+            switch ($Matches[1]) {
+                "1" { return "STOPPED" }
+                "2" { return "START_PENDING" }
+                "3" { return "STOP_PENDING" }
+                "4" { return "RUNNING" }
+                default { return $Matches[1] }
+            }
         }
     }
 
     return ""
 }
 
-function Stop-ExistingService {
+function Get-ServiceProcessId {
+    $output = & sc.exe queryex LanFileServer 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        return 0
+    }
+
+    foreach ($line in $output) {
+        if ($line -match "PID\s+:\s+(\d+)") {
+            return [int]$Matches[1]
+        }
+    }
+
+    return 0
+}
+
+function Stop-ServiceForRemoval {
+    param([string]$InstallDir)
+
     if (-not (Test-ServiceExists)) {
         return
     }
@@ -77,7 +100,7 @@ function Stop-ExistingService {
         & sc.exe stop LanFileServer | Out-Null
     }
 
-    $deadline = (Get-Date).AddSeconds(35)
+    $deadline = (Get-Date).AddSeconds(12)
     do {
         Start-Sleep -Milliseconds 500
         $state = Get-ServiceState
@@ -86,7 +109,37 @@ function Stop-ExistingService {
         }
     } while ((Get-Date) -lt $deadline)
 
-    throw "LanFileServer service did not stop in time. Close the manager window or restart Windows, then run setup again."
+    $pid = Get-ServiceProcessId
+    if ($pid -gt 0) {
+        Write-Host "Force stopping old LanFileServer service process $pid..."
+        Stop-Process -Id $pid -Force -ErrorAction SilentlyContinue
+    }
+
+    Stop-InstalledProcesses $InstallDir
+
+    $deadline = (Get-Date).AddSeconds(12)
+    do {
+        Start-Sleep -Milliseconds 500
+        $state = Get-ServiceState
+        if ($state -eq "STOPPED") {
+            return
+        }
+    } while ((Get-Date) -lt $deadline)
+}
+
+function Wait-ServiceDeleted {
+    param([int]$TimeoutSeconds = 30)
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    do {
+        if (-not (Test-ServiceExists)) {
+            return
+        }
+
+        Start-Sleep -Milliseconds 500
+    } while ((Get-Date) -lt $deadline)
+
+    throw "LanFileServer service is still being removed. Close any LanFileServer windows, wait a moment, then run setup again."
 }
 
 function Stop-InstalledProcesses {
@@ -105,6 +158,14 @@ function Stop-InstalledProcesses {
     }
 }
 
+function Stop-AnyLanFileServerProcess {
+    Get-Process -Name "LanFileServer" -ErrorAction SilentlyContinue |
+        ForEach-Object {
+            Write-Host "Stopping LanFileServer process $($_.Id)..."
+            Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+        }
+}
+
 function Copy-AppFiles {
     param(
         [string]$SourceDir,
@@ -119,9 +180,70 @@ function Copy-AppFiles {
 
     $output = & robocopy.exe $SourceDir $InstallDir /MIR /R:2 /W:1
     if ($LASTEXITCODE -gt 7) {
-        $message = ($output | Select-Object -Last 20) -join "`n"
-        throw "Failed to copy app files.`n$message"
+        Stop-AnyLanFileServerProcess
+        $output = & robocopy.exe $SourceDir $InstallDir /MIR /R:2 /W:1
+        if ($LASTEXITCODE -gt 7) {
+            $message = ($output | Select-Object -Last 20) -join "`n"
+            throw "Failed to copy app files.`n$message"
+        }
     }
+}
+
+function Get-ConfiguredPort {
+    param([string]$ConfigDir)
+
+    $configPath = Join-Path $ConfigDir "lanfileserver.config.json"
+    if (Test-Path -LiteralPath $configPath) {
+        try {
+            $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
+            if ($config.Port -and [int]$config.Port -gt 0) {
+                return [int]$config.Port
+            }
+        } catch {
+            return 5000
+        }
+    }
+
+    return 5000
+}
+
+function Remove-FirewallRules {
+    & netsh.exe advfirewall firewall delete rule name="LanFileServer HTTP" | Out-Null
+    & netsh.exe advfirewall firewall delete rule name="LanFileServer Discovery UDP" | Out-Null
+    & netsh.exe advfirewall firewall delete rule name="LanFileServer" | Out-Null
+}
+
+function Remove-RegistrationArtifacts {
+    Remove-Item -LiteralPath "HKLM:\Software\Classes\*\shell\LanFileServerTempShare" -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath "HKLM:\Software\Classes\Directory\shell\LanFileServerTempShare" -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath "HKLM:\Software\Classes\Folder\shell\LanFileServerTempShare" -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath "HKLM:\Software\Classes\lanfileserver" -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-FirewallRules
+}
+
+function Invoke-UninstallForUpgrade {
+    param([string]$InstallDir)
+
+    if (Test-ServiceExists) {
+        Write-Host "Existing LanFileServer service detected. Removing it before installation..."
+        Stop-ServiceForRemoval $InstallDir
+        & sc.exe delete LanFileServer | Out-Null
+        Wait-ServiceDeleted
+    }
+
+    Stop-InstalledProcesses $InstallDir
+    Remove-RegistrationArtifacts
+}
+
+function Register-FirewallRules {
+    param(
+        [string]$Exe,
+        [int]$Port
+    )
+
+    Remove-FirewallRules
+    & netsh.exe advfirewall firewall add rule name="LanFileServer HTTP" dir=in action=allow program="$Exe" enable=yes profile=any protocol=TCP localport=$Port remoteip=localsubnet | Out-Null
+    & netsh.exe advfirewall firewall add rule name="LanFileServer Discovery UDP" dir=in action=allow program="$Exe" enable=yes profile=any protocol=UDP localport=50501 remoteip=localsubnet | Out-Null
 }
 
 Assert-Admin
@@ -133,22 +255,16 @@ $configDir = Join-Path $env:ProgramData "LanFileServer\Config"
 New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 New-Item -ItemType Directory -Path $configDir -Force | Out-Null
 
-Stop-ExistingService
-Stop-InstalledProcesses $installDir
+Invoke-UninstallForUpgrade $installDir
 Copy-AppFiles $SourceDir $installDir
 
 $exe = Join-Path $installDir "LanFileServer.exe"
 $binPath = '"' + $exe + '" --service'
+$port = Get-ConfiguredPort $configDir
 
-$serviceExists = Test-ServiceExists
-
-if ($serviceExists) {
-    Run-Sc config LanFileServer binPath= $binPath start= auto DisplayName= "LanFileServer"
-} else {
-    Run-Sc create LanFileServer binPath= $binPath start= auto DisplayName= "LanFileServer"
-}
-
+Run-Sc create LanFileServer binPath= $binPath start= auto DisplayName= "LanFileServer"
 Run-Sc description LanFileServer "LAN file access backend service"
+Register-FirewallRules $exe $port
 
 $menuTargets = @(
     "HKLM\Software\Classes\*\shell\LanFileServerTempShare",
@@ -176,4 +292,5 @@ Write-Host "App: $installDir"
 Write-Host "Config: $configDir"
 Write-Host "Service: LanFileServer"
 Write-Host "Context menu: Share with LanFileServer"
+Write-Host "Firewall: TCP $port and UDP 50501 for local subnet"
 Write-Host "URL protocol: lanfileserver://"
