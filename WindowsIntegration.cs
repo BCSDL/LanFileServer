@@ -10,6 +10,7 @@ namespace LanFileServer;
 public static class WindowsIntegration
 {
     private const string FirewallHttpRuleName = "LanFileServer HTTP";
+    private const string FirewallHttpsRuleName = "LanFileServer HTTPS";
     private const string FirewallDiscoveryRuleName = "LanFileServer Discovery UDP";
 
     /// <summary>Indicates whether the current runtime is Windows.</summary>
@@ -73,7 +74,7 @@ public static class WindowsIntegration
         }
 
         RunSc("description", AppPaths.ServiceName, "局域网多设备安全文件访问后端服务");
-        RegisterFirewallRules(exe, store.Port);
+        RegisterFirewallRules(exe, store.Port, store.IsHttpEnabled, store.HttpsPort, store.IsHttpsEnabled);
         RegisterContextMenu(exe);
         RegisterUrlProtocol(exe);
         RunSc("start", AppPaths.ServiceName);
@@ -166,23 +167,45 @@ public static class WindowsIntegration
         }
     }
 
-    private static void RegisterFirewallRules(string exe, int port)
+    private static void RegisterFirewallRules(string exe, int httpPort, bool httpEnabled, int httpsPort, bool httpsEnabled)
     {
         UnregisterFirewallRules();
-        RunNetsh(
-            "advfirewall",
-            "firewall",
-            "add",
-            "rule",
-            $"name={FirewallHttpRuleName}",
-            "dir=in",
-            "action=allow",
-            $"program={exe}",
-            "enable=yes",
-            "profile=any",
-            "protocol=TCP",
-            $"localport={port}",
-            "remoteip=localsubnet");
+        if (httpEnabled)
+        {
+            RunNetsh(
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                $"name={FirewallHttpRuleName}",
+                "dir=in",
+                "action=allow",
+                $"program={exe}",
+                "enable=yes",
+                "profile=any",
+                "protocol=TCP",
+                $"localport={httpPort}",
+                "remoteip=localsubnet");
+        }
+
+        if (httpsEnabled)
+        {
+            RunNetsh(
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                $"name={FirewallHttpsRuleName}",
+                "dir=in",
+                "action=allow",
+                $"program={exe}",
+                "enable=yes",
+                "profile=any",
+                "protocol=TCP",
+                $"localport={httpsPort}",
+                "remoteip=localsubnet");
+        }
+
         RunNetsh(
             "advfirewall",
             "firewall",
@@ -242,6 +265,7 @@ public static class WindowsIntegration
     private static void UnregisterFirewallRules()
     {
         RunNetsh("advfirewall", "firewall", "delete", "rule", $"name={FirewallHttpRuleName}");
+        RunNetsh("advfirewall", "firewall", "delete", "rule", $"name={FirewallHttpsRuleName}");
         RunNetsh("advfirewall", "firewall", "delete", "rule", $"name={FirewallDiscoveryRuleName}");
         RunNetsh("advfirewall", "firewall", "delete", "rule", "name=LanFileServer");
     }

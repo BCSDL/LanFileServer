@@ -506,6 +506,146 @@ public sealed class CoreBehaviorTests
     }
 
     [Fact]
+    public void ServerStore_CreatesInitialNetworkSecurityDefaults()
+    {
+        string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+        string? previousOverride = Environment.GetEnvironmentVariable("LANFILESERVER_CONFIG_DIR");
+
+        try
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", tempDirectory);
+
+            var store = new ServerStore(AppContext.BaseDirectory);
+            var security = store.Snapshot().NetworkSecurity;
+
+            Assert.True(security.EnableHttp);
+            Assert.True(security.EnableHttps);
+            Assert.Equal(AppPaths.DefaultHttpsPort, security.HttpsPort);
+            Assert.Equal(HttpsModes.SelfSigned, security.HttpsMode);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", previousOverride);
+
+            if (Directory.Exists(tempDirectory))
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void CertificateHelpers_LoadHttpsCertificateCreatesSelfSignedPfx()
+    {
+        string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+        string? previousOverride = Environment.GetEnvironmentVariable("LANFILESERVER_CONFIG_DIR");
+
+        try
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", tempDirectory);
+            var store = new ServerStore(AppContext.BaseDirectory);
+
+            using var certificate = CertificateHelpers.LoadHttpsCertificate(store);
+
+            Assert.NotNull(certificate);
+            Assert.True(File.Exists(AppPaths.SelfSignedCertificatePath));
+            Assert.True(certificate.HasPrivateKey);
+            Assert.Equal(64, CertificateHelpers.CertificateFingerprintSha256(certificate).Length);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", previousOverride);
+
+            if (Directory.Exists(tempDirectory))
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void ServerStore_UpdateNetworkSecurityCanDisableHttps()
+    {
+        string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+        string? previousOverride = Environment.GetEnvironmentVariable("LANFILESERVER_CONFIG_DIR");
+
+        try
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", tempDirectory);
+            var store = new ServerStore(AppContext.BaseDirectory);
+
+            store.UpdateNetworkSecurity(new NetworkSecurityUpdateRequest
+            {
+                EnableHttps = false,
+                HttpsMode = HttpsModes.Disabled
+            });
+            var reloaded = new ServerStore(AppContext.BaseDirectory);
+            var security = reloaded.Snapshot().NetworkSecurity;
+
+            Assert.False(security.EnableHttps);
+            Assert.Equal(HttpsModes.Disabled, security.HttpsMode);
+            Assert.False(reloaded.IsHttpsEnabled);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", previousOverride);
+
+            if (Directory.Exists(tempDirectory))
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ServerEventHub_DeliversPublishedEventsToSubscribers()
+    {
+        var hub = new ServerEventHub();
+        await using var subscription = hub.Subscribe();
+
+        ServerEvent published = hub.Publish("files.changed", new Dictionary<string, object?>
+        {
+            ["rootId"] = "root-1",
+            ["path"] = "/result.txt"
+        });
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+
+        Assert.True(await subscription.Reader.WaitToReadAsync(timeout.Token));
+        Assert.True(subscription.Reader.TryRead(out ServerEvent? received));
+        Assert.Equal(published.Id, received.Id);
+        Assert.Equal("files.changed", received.Type);
+        Assert.Equal("root-1", received.Data["rootId"]);
+        Assert.Equal("/result.txt", received.Data["path"]);
+    }
+
+    [Fact]
+    public async Task PreviewHelpers_ReadTextPreviewCapsLargeText()
+    {
+        string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+
+        try
+        {
+            Directory.CreateDirectory(tempDirectory);
+            string file = Path.Combine(tempDirectory, "result.txt");
+            File.WriteAllText(file, new string('a', 1000));
+
+            TextPreview preview = await PreviewHelpers.ReadTextPreviewAsync(file, 200, CancellationToken.None);
+
+            Assert.Equal("result.txt", preview.Name);
+            Assert.Equal(200, preview.Text.Length);
+            Assert.True(preview.Truncated);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDirectory))
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
     public void ServerStore_CreatesInitialConfigInOverrideDirectory()
     {
         string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));

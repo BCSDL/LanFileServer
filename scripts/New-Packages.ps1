@@ -1,0 +1,192 @@
+param(
+    [string]$Configuration = "Release",
+    [string]$Runtime = "win-x64",
+    [string]$InstallZip,
+    [string]$DevZip
+)
+
+$ErrorActionPreference = "Stop"
+
+$repoRoot = Split-Path -Parent (Split-Path -Parent $PSCommandPath)
+$packageRoot = Join-Path ([IO.Path]::GetTempPath()) ("LanFileServer-package-" + [Guid]::NewGuid().ToString("N"))
+$publishDir = Join-Path $packageRoot "publish"
+$installStage = Join-Path $packageRoot "install"
+$devStage = Join-Path $packageRoot "dev"
+
+if (-not $InstallZip) {
+    $InstallZip = Join-Path $repoRoot "LanFileServer-Install.zip"
+}
+
+if (-not $DevZip) {
+    $DevZip = Join-Path $repoRoot "LanFileServer-Dev.zip"
+}
+
+function Step($name) {
+    Write-Host ""
+    Write-Host "==> $name"
+}
+
+function Assert-Tool($name) {
+    if (-not (Get-Command $name -ErrorAction SilentlyContinue)) {
+        throw "Required tool not found: $name"
+    }
+}
+
+function Copy-RequiredItem {
+    param(
+        [string]$Source,
+        [string]$Destination
+    )
+
+    if (-not (Test-Path -LiteralPath $Source)) {
+        throw "Required package item is missing: $Source"
+    }
+
+    Copy-Item -LiteralPath $Source -Destination $Destination -Recurse -Force
+}
+
+function Copy-OptionalItem {
+    param(
+        [string]$Source,
+        [string]$Destination
+    )
+
+    if (Test-Path -LiteralPath $Source) {
+        Copy-Item -LiteralPath $Source -Destination $Destination -Recurse -Force
+    }
+}
+
+function Remove-IfExists {
+    param([string]$Path)
+
+    if (Test-Path -LiteralPath $Path) {
+        Remove-Item -LiteralPath $Path -Recurse -Force
+    }
+}
+
+function Get-ZipEntryNames {
+    param($Archive)
+
+    return $Archive.Entries.FullName | ForEach-Object { $_.Replace("\", "/") }
+}
+
+Assert-Tool "dotnet"
+
+try {
+    Remove-IfExists $packageRoot
+    New-Item -ItemType Directory -Path $installStage -Force | Out-Null
+    New-Item -ItemType Directory -Path $devStage -Force | Out-Null
+
+    Step "Publish self-contained app"
+    & (Join-Path $repoRoot "installer\Publish-Windows.ps1") `
+        -Configuration $Configuration `
+        -Runtime $Runtime `
+        -OutputDir $publishDir
+
+    if ($LASTEXITCODE -ne 0) {
+        throw "Publish failed with exit code $LASTEXITCODE"
+    }
+
+    if (-not (Test-Path -LiteralPath (Join-Path $publishDir "LanFileServer.exe"))) {
+        throw "Publish output is missing LanFileServer.exe."
+    }
+
+    Step "Create install package"
+    New-Item -ItemType Directory -Path (Join-Path $installStage "App") -Force | Out-Null
+    Copy-Item -Path (Join-Path $publishDir "*") -Destination (Join-Path $installStage "App") -Recurse -Force
+    Copy-RequiredItem (Join-Path $repoRoot "installer") (Join-Path $installStage "installer")
+    Copy-RequiredItem (Join-Path $repoRoot "LanFileServer.Setup.cmd") $installStage
+    Copy-RequiredItem (Join-Path $repoRoot "LanFileServer.Uninstall.cmd") $installStage
+    Copy-RequiredItem (Join-Path $repoRoot "README.md") $installStage
+    Remove-IfExists $InstallZip
+    Compress-Archive -Path (Join-Path $installStage "*") -DestinationPath $InstallZip -Force
+
+    Step "Create development package"
+    $devRootFiles = @(
+        ".editorconfig",
+        ".gitattributes",
+        ".gitignore",
+        "appsettings.Development.json",
+        "appsettings.json",
+        "AppPaths.cs",
+        "CertificateHelpers.cs",
+        "DesktopLauncher.cs",
+        "DiscoveryBroadcastService.cs",
+        "FileAccessHelpers.cs",
+        "HtmlPages.cs",
+        "LanFileServer.Check.cmd",
+        "LanFileServer.csproj",
+        "LanFileServer.Package.cmd",
+        "LanFileServer.Publish.cmd",
+        "LanFileServer.Setup.cmd",
+        "LanFileServer.Uninstall.cmd",
+        "LanFileServerEndpoints.cs",
+        "LanFileServerStartup.cs",
+        "Models.cs",
+        "PreviewHelpers.cs",
+        "Program.cs",
+        "QrCodeHelpers.cs",
+        "README.md",
+        "SecurityHelpers.cs",
+        "ServerEventHub.cs",
+        "ServerStore.cs",
+        "SharedRootSafety.cs",
+        "SharedRootWatcherService.cs",
+        "WindowsIntegration.cs"
+    )
+
+    foreach ($file in $devRootFiles) {
+        Copy-OptionalItem (Join-Path $repoRoot $file) $devStage
+    }
+
+    foreach ($directory in @(".github", "docs", "installer", "Properties", "scripts")) {
+        Copy-OptionalItem (Join-Path $repoRoot $directory) (Join-Path $devStage $directory)
+    }
+
+    $testStage = Join-Path $devStage "LanFileServer.Tests"
+    New-Item -ItemType Directory -Path $testStage -Force | Out-Null
+    Copy-RequiredItem (Join-Path $repoRoot "LanFileServer.Tests\LanFileServer.Tests.csproj") $testStage
+    Copy-RequiredItem (Join-Path $repoRoot "LanFileServer.Tests\CoreBehaviorTests.cs") $testStage
+
+    Remove-IfExists $DevZip
+    Compress-Archive -Path (Join-Path $devStage "*") -DestinationPath $DevZip -Force
+
+    Step "Verify packages"
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $installArchive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $InstallZip).Path)
+    $devArchive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $DevZip).Path)
+    try {
+        $installEntries = Get-ZipEntryNames $installArchive
+        $devEntries = Get-ZipEntryNames $devArchive
+
+        if (-not ($installEntries -contains "App/LanFileServer.exe")) {
+            throw "Install package is missing App/LanFileServer.exe"
+        }
+
+        if (-not ($devEntries -contains "scripts/New-Packages.ps1")) {
+            throw "Development package is missing scripts/New-Packages.ps1"
+        }
+
+        $devExeCount = ($devEntries | Where-Object { $_ -like "*.exe" } | Measure-Object).Count
+        $devBuildOutputCount = ($devEntries | Where-Object {
+                $_ -like "*/bin/*" -or
+                $_ -like "*/obj/*" -or
+                $_ -like "publish/*"
+            } | Measure-Object).Count
+
+        if ($devExeCount -gt 0 -or $devBuildOutputCount -gt 0) {
+            throw "Development package contains build output or executables."
+        }
+
+        Write-Host ""
+        Write-Host "Install package: $InstallZip"
+        Write-Host "Development package: $DevZip"
+    }
+    finally {
+        $installArchive.Dispose()
+        $devArchive.Dispose()
+    }
+}
+finally {
+    Remove-IfExists $packageRoot
+}

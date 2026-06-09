@@ -62,6 +62,8 @@ try {
     Step "Installer script syntax"
     Get-ChildItem -LiteralPath (Join-Path $repoRoot "installer") -Filter "*.ps1" |
         ForEach-Object { Test-PowerShellSyntax $_.FullName }
+    Get-ChildItem -LiteralPath (Join-Path $repoRoot "scripts") -Filter "*.ps1" |
+        ForEach-Object { Test-PowerShellSyntax $_.FullName }
 
     Step "Self-contained publish smoke test"
     if (Test-Path -LiteralPath $publishCheck) {

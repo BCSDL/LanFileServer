@@ -13,6 +13,10 @@ LanFileServer-Dev.zip
 
 # Local configuration and secrets
 lanfileserver.config.json
+*.pfx
+*.p12
+*.pem
+*.key
 
 # Visual Studio / user state
 .vs/

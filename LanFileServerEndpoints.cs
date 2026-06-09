@@ -4,28 +4,87 @@ using System.Text.Json;
 namespace LanFileServer;
 
 /// <summary>
-/// Registers all HTTP endpoints exposed by the LAN file server backend.
+/// 注册局域网文件服务端暴露的 HTTP/HTTPS 接口。
 /// </summary>
 public static class LanFileServerEndpoints
 {
     /// <summary>The single CORS policy used by the local LAN backend.</summary>
     public const string CorsPolicyName = "AllowAll";
 
+    private static readonly JsonSerializerOptions SseJsonOptions = new(JsonSerializerDefaults.Web);
+
     /// <summary>Maps the service home page, admin page, API endpoints, pairing flow, and temp-share routes.</summary>
     public static WebApplication MapLanFileServerEndpoints(this WebApplication app)
     {
         var store = app.Services.GetRequiredService<ServerStore>();
+        var eventHub = app.Services.GetRequiredService<ServerEventHub>();
 
         app.MapGet("/", () => Results.Content(HtmlPages.Home(), "text/html; charset=utf-8"));
         app.MapGet("/admin", () => Results.Content(HtmlPages.Admin(), "text/html; charset=utf-8"));
 
+        MapEventEndpoints(app, store, eventHub);
         MapDeviceEndpoints(app, store);
-        MapAdminEndpoints(app, store);
-        MapFileEndpoints(app, store);
-        MapPairingEndpoints(app, store);
-        MapTempShareEndpoints(app, store);
+        MapAdminEndpoints(app, store, eventHub);
+        MapFileEndpoints(app, store, eventHub);
+        MapPairingEndpoints(app, store, eventHub);
+        MapTempShareEndpoints(app, store, eventHub);
 
         return app;
+    }
+
+    private static void MapEventEndpoints(WebApplication app, ServerStore store, ServerEventHub eventHub)
+    {
+        app.MapGet("/api/events", async (HttpRequest request, HttpResponse response) =>
+        {
+            var auth = store.Authenticate(request);
+            if (!CanRead(auth))
+            {
+                response.StatusCode = StatusCodes.Status401Unauthorized;
+                return;
+            }
+
+            var initial = new ServerEvent
+            {
+                Type = "events.connected",
+                Data = new Dictionary<string, object?>
+                {
+                    ["actorId"] = auth.ActorId,
+                    ["permission"] = auth.Permission
+                }
+            };
+
+            await WriteSseStream(
+                response,
+                eventHub.Subscribe(),
+                _ => true,
+                new[] { initial },
+                request.HttpContext.RequestAborted);
+        });
+
+        app.MapGet("/api/pair/events", async (HttpRequest request, HttpResponse response, string? requestId) =>
+        {
+            if (string.IsNullOrWhiteSpace(requestId))
+            {
+                response.StatusCode = StatusCodes.Status400BadRequest;
+                await response.WriteAsync("requestId is required", request.HttpContext.RequestAborted);
+                return;
+            }
+
+            var pending = store.PairStatus(requestId.Trim());
+            if (pending == null)
+            {
+                response.StatusCode = StatusCodes.Status404NotFound;
+                await response.WriteAsync("配对请求不存在", request.HttpContext.RequestAborted);
+                return;
+            }
+
+            await WriteSseStream(
+                response,
+                eventHub.Subscribe(),
+                serverEvent => PairEventMatches(serverEvent, requestId),
+                new[] { PairStatusEvent(pending) },
+                request.HttpContext.RequestAborted);
+        });
     }
 
     private static void MapDeviceEndpoints(WebApplication app, ServerStore store)
@@ -39,20 +98,27 @@ public static class LanFileServerEndpoints
         app.MapGet("/api/device", () =>
         {
             var config = store.Snapshot();
+            string host = NetworkHelpers.GetLocalIPv4();
+            var network = NetworkPayload(store, config, host);
             return Results.Ok(new
             {
                 scheme = "lan-file-access",
                 version = config.Version,
                 deviceId = config.ServerId,
                 deviceName = config.ServerName,
-                host = NetworkHelpers.GetLocalIPv4(),
+                host,
                 port = config.Port,
-                discoveryPort = DiscoveryBroadcastService.BroadcastPort
+                discoveryPort = DiscoveryBroadcastService.BroadcastPort,
+                http = network.http,
+                https = network.https,
+                preferredAppBaseUrl = network.preferredAppBaseUrl,
+                tempShareBaseUrl = network.tempShareBaseUrl,
+                serverFingerprint = SecurityHelpers.Sha256(config.ServerId)[..16]
             });
         });
     }
 
-    private static void MapAdminEndpoints(WebApplication app, ServerStore store)
+    private static void MapAdminEndpoints(WebApplication app, ServerStore store, ServerEventHub eventHub)
     {
         app.MapGet("/api/admin/config", (HttpRequest request) =>
         {
@@ -63,7 +129,9 @@ public static class LanFileServerEndpoints
             }
 
             var config = store.Snapshot();
-            string baseUrl = LocalBaseUrl(config.Port);
+            string host = NetworkHelpers.GetLocalIPv4();
+            string baseUrl = TempShareBaseUrl(store);
+            var network = NetworkPayload(store, config, host);
 
             return Results.Ok(new
             {
@@ -71,9 +139,14 @@ public static class LanFileServerEndpoints
                 config.ServerId,
                 config.ServerName,
                 config.Port,
-                host = NetworkHelpers.GetLocalIPv4(),
+                host,
                 configPath = store.ConfigPath,
                 discoveryPort = DiscoveryBroadcastService.BroadcastPort,
+                networkSecurity = SafeNetworkSecurity(config.NetworkSecurity),
+                http = network.http,
+                https = network.https,
+                preferredAppBaseUrl = network.preferredAppBaseUrl,
+                tempShareBaseUrl = network.tempShareBaseUrl,
                 sharedRoots = config.SharedRoots,
                 clients = config.Clients.Select(x => new
                 {
@@ -103,7 +176,65 @@ public static class LanFileServerEndpoints
         app.MapPost("/api/admin/device", (HttpRequest request, DeviceUpdateRequest update) =>
         {
             var auth = store.Authenticate(request);
-            return auth.IsAdmin ? Results.Ok(store.UpdateDevice(update)) : Results.Unauthorized();
+            if (!auth.IsAdmin)
+            {
+                return Results.Unauthorized();
+            }
+
+            var config = store.UpdateDevice(update);
+            eventHub.Publish("device.updated", new Dictionary<string, object?>
+            {
+                ["serverId"] = config.ServerId,
+                ["serverName"] = config.ServerName
+            });
+            return Results.Ok(config);
+        });
+
+        app.MapGet("/api/admin/network-security", (HttpRequest request) =>
+        {
+            var auth = store.Authenticate(request);
+            if (!auth.IsAdmin)
+            {
+                return Results.Unauthorized();
+            }
+
+            var config = store.Snapshot();
+            string host = NetworkHelpers.GetLocalIPv4();
+            var network = NetworkPayload(store, config, host);
+            return Results.Ok(new
+            {
+                settings = SafeNetworkSecurity(config.NetworkSecurity),
+                certificate = CertificateHelpers.GetHttpsCertificateInfo(store),
+                http = network.http,
+                https = network.https,
+                preferredAppBaseUrl = network.preferredAppBaseUrl,
+                tempShareBaseUrl = network.tempShareBaseUrl
+            });
+        });
+
+        app.MapPost("/api/admin/network-security", (HttpRequest request, NetworkSecurityUpdateRequest update) =>
+        {
+            var auth = store.Authenticate(request);
+            if (!auth.IsAdmin)
+            {
+                return Results.Unauthorized();
+            }
+
+            var settings = store.UpdateNetworkSecurity(update);
+            eventHub.Publish("network-security.changed", new Dictionary<string, object?>
+            {
+                ["enableHttp"] = settings.EnableHttp,
+                ["enableHttps"] = settings.EnableHttps,
+                ["httpsMode"] = settings.HttpsMode,
+                ["httpsPort"] = settings.HttpsPort,
+                ["restartRequired"] = true
+            });
+            return Results.Ok(new
+            {
+                message = "网络安全配置已保存，端口或证书变化需要重启服务后生效。",
+                restartRequired = true,
+                settings = SafeNetworkSecurity(settings)
+            });
         });
 
         app.MapPost("/api/admin/roots", (HttpRequest request, AddRootRequest add) =>
@@ -116,7 +247,9 @@ public static class LanFileServerEndpoints
 
             try
             {
-                return Results.Ok(store.AddRoot(add));
+                var root = store.AddRoot(add);
+                PublishRootChanged(eventHub, "added", root);
+                return Results.Ok(root);
             }
             catch (Exception ex)
             {
@@ -135,7 +268,13 @@ public static class LanFileServerEndpoints
             try
             {
                 var root = store.UpdateRoot(rootId, update);
-                return root == null ? Results.NotFound("共享路径不存在") : Results.Ok(root);
+                if (root == null)
+                {
+                    return Results.NotFound("共享路径不存在");
+                }
+
+                PublishRootChanged(eventHub, "updated", root);
+                return Results.Ok(root);
             }
             catch (Exception ex)
             {
@@ -151,9 +290,13 @@ public static class LanFileServerEndpoints
                 return Results.Unauthorized();
             }
 
-            return store.RemoveRoot(rootId)
-                ? Results.Ok(new { message = "共享路径已删除" })
-                : Results.NotFound("共享路径不存在");
+            if (!store.RemoveRoot(rootId))
+            {
+                return Results.NotFound("共享路径不存在");
+            }
+
+            PublishRootChanged(eventHub, "removed", rootId: rootId);
+            return Results.Ok(new { message = "共享路径已删除" });
         });
 
         app.MapGet("/api/admin/clients", (HttpRequest request) =>
@@ -171,7 +314,13 @@ public static class LanFileServerEndpoints
             }
 
             var client = store.UpdateClient(clientId, update);
-            return client == null ? Results.NotFound("客户端不存在") : Results.Ok(client);
+            if (client == null)
+            {
+                return Results.NotFound("客户端不存在");
+            }
+
+            PublishClientChanged(eventHub, "updated", client);
+            return Results.Ok(client);
         });
 
         app.MapDelete("/api/admin/clients/{clientId}", (HttpRequest request, string clientId) =>
@@ -182,9 +331,17 @@ public static class LanFileServerEndpoints
                 return Results.Unauthorized();
             }
 
-            return store.RemoveClient(clientId)
-                ? Results.Ok(new { message = "客户端授权已撤销" })
-                : Results.NotFound("客户端不存在");
+            if (!store.RemoveClient(clientId))
+            {
+                return Results.NotFound("客户端不存在");
+            }
+
+            eventHub.Publish("clients.changed", new Dictionary<string, object?>
+            {
+                ["action"] = "removed",
+                ["clientId"] = clientId
+            });
+            return Results.Ok(new { message = "客户端授权已撤销" });
         });
 
         app.MapGet("/api/admin/logs", (HttpRequest request) =>
@@ -257,7 +414,7 @@ public static class LanFileServerEndpoints
         });
     }
 
-    private static void MapFileEndpoints(WebApplication app, ServerStore store)
+    private static void MapFileEndpoints(WebApplication app, ServerStore store, ServerEventHub eventHub)
     {
         app.MapGet("/api/files", (
             HttpRequest request,
@@ -374,6 +531,105 @@ public static class LanFileServerEndpoints
             return FileAccessHelpers.FileResult(fullPath, download: false);
         });
 
+        app.MapGet("/api/stream", (HttpRequest request, string? rootId, string? path) =>
+        {
+            var auth = store.Authenticate(request);
+            if (!CanRead(auth))
+            {
+                return Results.Unauthorized();
+            }
+
+            var root = ResolveRoot(store, rootId);
+            if (root == null)
+            {
+                return Results.BadRequest("共享路径不存在");
+            }
+
+            if (!EnsureRootAllowed(root, out string rootMessage))
+            {
+                return Results.BadRequest(rootMessage);
+            }
+
+            string fullPath = FileAccessHelpers.SafePath(root.PhysicalPath, path);
+            if (!File.Exists(fullPath))
+            {
+                return Results.NotFound("文件不存在");
+            }
+
+            return FileAccessHelpers.FileResult(fullPath, download: false);
+        });
+
+        app.MapGet("/api/preview/text", async (HttpRequest request, string? rootId, string? path, int? maxChars) =>
+        {
+            var auth = store.Authenticate(request);
+            if (!CanRead(auth))
+            {
+                return Results.Unauthorized();
+            }
+
+            var root = ResolveRoot(store, rootId);
+            if (root == null)
+            {
+                return Results.BadRequest("共享路径不存在");
+            }
+
+            if (!EnsureRootAllowed(root, out string rootMessage))
+            {
+                return Results.BadRequest(rootMessage);
+            }
+
+            string fullPath = FileAccessHelpers.SafePath(root.PhysicalPath, path);
+            if (!File.Exists(fullPath))
+            {
+                return Results.NotFound("文件不存在");
+            }
+
+            try
+            {
+                var preview = await PreviewHelpers.ReadTextPreviewAsync(fullPath, maxChars, request.HttpContext.RequestAborted);
+                return Results.Ok(preview);
+            }
+            catch (Exception ex)
+            {
+                return Results.BadRequest(ex.Message);
+            }
+        });
+
+        app.MapGet("/api/thumbnail", (HttpRequest request, string? rootId, string? path, int? size) =>
+        {
+            var auth = store.Authenticate(request);
+            if (!CanRead(auth))
+            {
+                return Results.Unauthorized();
+            }
+
+            var root = ResolveRoot(store, rootId);
+            if (root == null)
+            {
+                return Results.BadRequest("共享路径不存在");
+            }
+
+            if (!EnsureRootAllowed(root, out string rootMessage))
+            {
+                return Results.BadRequest(rootMessage);
+            }
+
+            string fullPath = FileAccessHelpers.SafePath(root.PhysicalPath, path);
+            if (!File.Exists(fullPath))
+            {
+                return Results.NotFound("文件不存在");
+            }
+
+            try
+            {
+                return Results.File(PreviewHelpers.CreateThumbnail(fullPath, size), "image/jpeg");
+            }
+            catch (Exception ex)
+            {
+                return Results.BadRequest(ex.Message);
+            }
+        });
+
         app.MapPost("/api/upload", async (HttpRequest request, string? rootId, string? path) =>
         {
             var auth = store.Authenticate(request);
@@ -425,6 +681,7 @@ public static class LanFileServerEndpoints
             }
 
             store.AddLog(request, auth, "upload", $"{root.Id}:{path ?? "/"}", $"ok:{saved.Count}");
+            PublishFilesChanged(eventHub, "api-upload", root, path, saved.Count);
             return Results.Ok(new { message = "文件上传成功", count = saved.Count, files = saved });
         });
 
@@ -476,6 +733,15 @@ public static class LanFileServerEndpoints
             }
 
             store.AddLog(request, auth, "delete", $"{deleted.Count} item(s)", "ok");
+            foreach (var group in deleted.GroupBy(item => item.RootId, StringComparer.OrdinalIgnoreCase))
+            {
+                var changedRoot = ResolveRoot(store, group.Key);
+                if (changedRoot != null)
+                {
+                    PublishFilesChanged(eventHub, "api-delete", changedRoot, "/", group.Count());
+                }
+            }
+
             return Results.Ok(new { message = "批量删除完成", deletedCount = deleted.Count, missingCount = missing.Count, deleted, missing });
         });
 
@@ -531,7 +797,7 @@ public static class LanFileServerEndpoints
         });
     }
 
-    private static void MapPairingEndpoints(WebApplication app, ServerStore store)
+    private static void MapPairingEndpoints(WebApplication app, ServerStore store, ServerEventHub eventHub)
     {
         app.MapPost("/api/admin/pairing/start", (HttpRequest request) =>
         {
@@ -543,15 +809,22 @@ public static class LanFileServerEndpoints
 
             var ticket = store.CreatePairTicket(TimeSpan.FromMinutes(2));
             var config = store.Snapshot();
+            string host = NetworkHelpers.GetLocalIPv4();
+            var network = NetworkPayload(store, config, host);
             var payload = new
             {
                 scheme = "lan-file-access",
                 version = config.Version,
                 serverId = config.ServerId,
                 serverName = config.ServerName,
-                host = NetworkHelpers.GetLocalIPv4(),
+                host,
                 port = config.Port,
                 fingerprint = SecurityHelpers.Sha256(config.ServerId)[..16],
+                http = network.http,
+                https = network.https,
+                preferredAppBaseUrl = network.preferredAppBaseUrl,
+                tempShareBaseUrl = network.tempShareBaseUrl,
+                certificateFingerprint = network.certificateFingerprint,
                 pairCode = ticket.PairCode,
                 expiresAt = new DateTimeOffset(ticket.ExpiresAt).ToUnixTimeMilliseconds()
             };
@@ -573,6 +846,8 @@ public static class LanFileServerEndpoints
             {
                 var pending = store.CreatePairRequest(pairRequest);
                 store.AddLog(request, new AuthContext { ActorId = pending.ClientId, ActorName = pending.ClientName }, "pair-request", pending.RequestId, "pending");
+                eventHub.Publish("pair.requested", PairEventData(pending));
+                eventHub.Publish("pair.status", PairEventData(pending));
                 return Results.Ok(new
                 {
                     pending.RequestId,
@@ -595,6 +870,8 @@ public static class LanFileServerEndpoints
             }
 
             var config = store.Snapshot();
+            string host = NetworkHelpers.GetLocalIPv4();
+            var network = NetworkPayload(store, config, host);
             return Results.Ok(new
             {
                 pending.RequestId,
@@ -606,9 +883,13 @@ public static class LanFileServerEndpoints
                 {
                     config.ServerId,
                     config.ServerName,
-                    host = NetworkHelpers.GetLocalIPv4(),
+                    host,
                     config.Port,
-                    fingerprint = SecurityHelpers.Sha256(config.ServerId)[..16]
+                    fingerprint = SecurityHelpers.Sha256(config.ServerId)[..16],
+                    http = network.http,
+                    https = network.https,
+                    preferredAppBaseUrl = network.preferredAppBaseUrl,
+                    certificateFingerprint = network.certificateFingerprint
                 } : null
             });
         });
@@ -642,7 +923,21 @@ public static class LanFileServerEndpoints
             }
 
             var pending = store.ApprovePairRequest(requestId, decision.Permission);
-            return pending == null ? Results.NotFound("配对请求不存在") : Results.Ok(new { pending.RequestId, pending.Status, pending.Permission });
+            if (pending == null)
+            {
+                return Results.NotFound("配对请求不存在");
+            }
+
+            eventHub.Publish("pair.status", PairEventData(pending));
+            eventHub.Publish("clients.changed", new Dictionary<string, object?>
+            {
+                ["action"] = "paired",
+                ["clientId"] = pending.ClientId,
+                ["clientName"] = pending.ClientName,
+                ["permission"] = pending.Permission,
+                ["enabled"] = true
+            });
+            return Results.Ok(new { pending.RequestId, pending.Status, pending.Permission });
         });
 
         app.MapPost("/api/admin/pairing/requests/{requestId}/deny", (HttpRequest request, string requestId) =>
@@ -654,11 +949,17 @@ public static class LanFileServerEndpoints
             }
 
             var pending = store.DenyPairRequest(requestId);
-            return pending == null ? Results.NotFound("配对请求不存在") : Results.Ok(new { pending.RequestId, pending.Status });
+            if (pending == null)
+            {
+                return Results.NotFound("配对请求不存在");
+            }
+
+            eventHub.Publish("pair.status", PairEventData(pending));
+            return Results.Ok(new { pending.RequestId, pending.Status });
         });
     }
 
-    private static void MapTempShareEndpoints(WebApplication app, ServerStore store)
+    private static void MapTempShareEndpoints(WebApplication app, ServerStore store, ServerEventHub eventHub)
     {
         app.MapGet("/api/admin/temp-shares", (
             HttpRequest request,
@@ -676,7 +977,7 @@ public static class LanFileServerEndpoints
                 return Results.Unauthorized();
             }
 
-            string baseUrl = LocalBaseUrl(store.Port);
+            string baseUrl = TempShareBaseUrl(store);
             var shares = store.TempShares().AsEnumerable();
             shares = FilterTimeRange(shares, from, to, share => share.CreatedAt);
             if (!string.IsNullOrWhiteSpace(client))
@@ -730,7 +1031,8 @@ public static class LanFileServerEndpoints
             try
             {
                 var share = store.CreateTempShare(create, auth);
-                string url = TempShareUrl(LocalBaseUrl(store.Port), share);
+                string url = TempShareUrl(TempShareBaseUrl(store), share);
+                PublishTempShareChanged(eventHub, "created", share);
                 return Results.Ok(new
                 {
                     share.Id,
@@ -776,7 +1078,8 @@ public static class LanFileServerEndpoints
             try
             {
                 var share = store.CreateTempShareForPaths(paths, create.Name, create.TtlMinutes, auth, create.MaxDownloads);
-                string url = TempShareUrl(LocalBaseUrl(store.Port), share);
+                string url = TempShareUrl(TempShareBaseUrl(store), share);
+                PublishTempShareChanged(eventHub, "created", share);
                 return Results.Ok(new
                 {
                     share.Id,
@@ -802,9 +1105,17 @@ public static class LanFileServerEndpoints
                 return Results.Unauthorized();
             }
 
-            return store.RevokeTempShare(id)
-                ? Results.Ok(new { message = "临时分享已撤销" })
-                : Results.NotFound("临时分享不存在");
+            if (!store.RevokeTempShare(id))
+            {
+                return Results.NotFound("临时分享不存在");
+            }
+
+            eventHub.Publish("temp-shares.changed", new Dictionary<string, object?>
+            {
+                ["action"] = "revoked",
+                ["shareId"] = id
+            });
+            return Results.Ok(new { message = "临时分享已撤销" });
         });
 
         app.MapGet("/share/{id}", (string id, string? key) =>
@@ -849,6 +1160,7 @@ public static class LanFileServerEndpoints
                 return Results.BadRequest("下载次数已用尽");
             }
 
+            PublishTempShareChanged(eventHub, "downloaded", share);
             string zipName = $"{SafeFileName(share.Name)}-{DateTime.Now:yyyyMMddHHmmss}.zip";
             return Results.File(memoryStream, "application/zip", zipName);
         });
@@ -900,6 +1212,7 @@ public static class LanFileServerEndpoints
                     return Results.BadRequest("下载次数已用尽");
                 }
 
+                PublishTempShareChanged(eventHub, "downloaded", share);
                 return FileAccessHelpers.FileResult(fullPath, download: true);
             }
 
@@ -935,11 +1248,215 @@ public static class LanFileServerEndpoints
                 return Results.BadRequest("下载次数已用尽");
             }
 
+            PublishTempShareChanged(eventHub, "downloaded", share);
             string zipName = root == null
                 ? $"{Path.GetFileName(fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))}-{DateTime.Now:yyyyMMddHHmmss}.zip"
                 : $"{root.Name}-{DateTime.Now:yyyyMMddHHmmss}.zip";
             return Results.File(memoryStream, "application/zip", zipName);
         });
+    }
+
+    private static async Task WriteSseStream(
+        HttpResponse response,
+        ServerEventSubscription subscription,
+        Func<ServerEvent, bool> shouldSend,
+        IEnumerable<ServerEvent> initialEvents,
+        CancellationToken cancellationToken)
+    {
+        response.ContentType = "text/event-stream; charset=utf-8";
+        response.Headers.CacheControl = "no-cache";
+        response.Headers.TryAdd("X-Accel-Buffering", "no");
+
+        await using (subscription)
+        {
+            try
+            {
+                foreach (var initialEvent in initialEvents)
+                {
+                    await WriteSseEvent(response, initialEvent, cancellationToken);
+                }
+
+                await foreach (var serverEvent in subscription.Reader.ReadAllAsync(cancellationToken))
+                {
+                    if (shouldSend(serverEvent))
+                    {
+                        await WriteSseEvent(response, serverEvent, cancellationToken);
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Client closed the SSE connection.
+            }
+            catch (IOException)
+            {
+                // Client closed the SSE connection.
+            }
+        }
+    }
+
+    private static async Task WriteSseEvent(HttpResponse response, ServerEvent serverEvent, CancellationToken cancellationToken)
+    {
+        if (serverEvent.Id > 0)
+        {
+            await response.WriteAsync($"id: {serverEvent.Id}\n", cancellationToken);
+        }
+
+        await response.WriteAsync($"event: {serverEvent.Type}\n", cancellationToken);
+        string json = JsonSerializer.Serialize(serverEvent, SseJsonOptions);
+        foreach (string line in json.Split('\n'))
+        {
+            await response.WriteAsync($"data: {line}\n", cancellationToken);
+        }
+
+        await response.WriteAsync("\n", cancellationToken);
+        await response.Body.FlushAsync(cancellationToken);
+    }
+
+    private static ServerEvent PairStatusEvent(PendingPairRequest pending)
+    {
+        return new ServerEvent
+        {
+            Type = "pair.status",
+            Data = PairEventData(pending)
+        };
+    }
+
+    private static Dictionary<string, object?> PairEventData(PendingPairRequest pending)
+    {
+        return new Dictionary<string, object?>
+        {
+            ["requestId"] = pending.RequestId,
+            ["clientId"] = pending.ClientId,
+            ["clientName"] = pending.ClientName,
+            ["status"] = pending.Status,
+            ["permission"] = pending.Permission,
+            ["expiresAt"] = pending.ExpiresAt
+        };
+    }
+
+    private static bool PairEventMatches(ServerEvent serverEvent, string requestId)
+    {
+        return string.Equals(serverEvent.Type, "pair.status", StringComparison.OrdinalIgnoreCase) &&
+            serverEvent.Data.TryGetValue("requestId", out object? value) &&
+            string.Equals(value?.ToString(), requestId.Trim(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static void PublishRootChanged(ServerEventHub eventHub, string action, SharedRoot? root = null, string? rootId = null)
+    {
+        eventHub.Publish("roots.changed", new Dictionary<string, object?>
+        {
+            ["action"] = action,
+            ["rootId"] = root?.Id ?? rootId ?? "",
+            ["rootName"] = root?.Name ?? "",
+            ["permission"] = root?.Permission ?? ""
+        });
+    }
+
+    private static void PublishClientChanged(ServerEventHub eventHub, string action, AuthorizedClient client)
+    {
+        eventHub.Publish("clients.changed", new Dictionary<string, object?>
+        {
+            ["action"] = action,
+            ["clientId"] = client.ClientId,
+            ["clientName"] = client.ClientName,
+            ["permission"] = client.Permission,
+            ["enabled"] = client.Enabled
+        });
+    }
+
+    private static void PublishFilesChanged(ServerEventHub eventHub, string source, SharedRoot root, string? path, int count)
+    {
+        eventHub.Publish("files.changed", new Dictionary<string, object?>
+        {
+            ["source"] = source,
+            ["rootId"] = root.Id,
+            ["rootName"] = root.Name,
+            ["path"] = ToEventPath(path),
+            ["count"] = count
+        });
+    }
+
+    private static void PublishTempShareChanged(ServerEventHub eventHub, string action, TempShare share)
+    {
+        eventHub.Publish("temp-shares.changed", new Dictionary<string, object?>
+        {
+            ["action"] = action,
+            ["shareId"] = share.Id,
+            ["name"] = share.Name,
+            ["downloadCount"] = share.DownloadCount,
+            ["maxDownloads"] = share.MaxDownloads,
+            ["revoked"] = share.Revoked,
+            ["expiresAt"] = share.ExpiresAt
+        });
+    }
+
+    private static string ToEventPath(string? path)
+    {
+        string normalized = FileAccessHelpers.NormalizeRelativePath(path);
+        return string.IsNullOrWhiteSpace(normalized) ? "/" : "/" + normalized.TrimStart('/');
+    }
+
+    private static dynamic NetworkPayload(ServerStore store, ServerConfig config, string host)
+    {
+        var security = config.NetworkSecurity;
+        string httpBaseUrl = string.IsNullOrWhiteSpace(security.PublicHttpBaseUrl)
+            ? $"http://{host}:{config.Port}"
+            : security.PublicHttpBaseUrl!;
+        string httpsBaseUrl = string.IsNullOrWhiteSpace(security.PublicHttpsBaseUrl)
+            ? $"https://{host}:{security.HttpsPort}"
+            : security.PublicHttpsBaseUrl!;
+        var certificate = CertificateHelpers.GetHttpsCertificateInfo(store);
+        bool httpsAvailable = security.EnableHttps &&
+            !string.Equals(security.HttpsMode, HttpsModes.Disabled, StringComparison.OrdinalIgnoreCase) &&
+            certificate.Available;
+
+        var http = new
+        {
+            enabled = security.EnableHttp,
+            host,
+            port = config.Port,
+            baseUrl = httpBaseUrl,
+            purpose = "admin,temp-share,compat"
+        };
+        var https = new
+        {
+            enabled = httpsAvailable,
+            host,
+            port = security.HttpsPort,
+            mode = security.HttpsMode,
+            baseUrl = httpsBaseUrl,
+            certificateFingerprint = certificate.FingerprintSha256,
+            certificateSubject = certificate.Subject,
+            certificateNotAfter = certificate.NotAfter,
+            publicBaseUrl = security.PublicHttpsBaseUrl,
+            endpoints = security.Endpoints
+        };
+
+        return new
+        {
+            http,
+            https,
+            preferredAppBaseUrl = httpsAvailable ? httpsBaseUrl : httpBaseUrl,
+            tempShareBaseUrl = security.EnableHttp ? httpBaseUrl : httpsAvailable ? httpsBaseUrl : httpBaseUrl,
+            certificateFingerprint = certificate.FingerprintSha256
+        };
+    }
+
+    private static object SafeNetworkSecurity(NetworkSecurityConfig security)
+    {
+        return new
+        {
+            security.EnableHttp,
+            security.EnableHttps,
+            security.HttpsPort,
+            security.HttpsMode,
+            security.PfxPath,
+            hasPfxPassword = !string.IsNullOrEmpty(security.PfxPassword),
+            security.PublicHttpsBaseUrl,
+            security.PublicHttpBaseUrl,
+            security.Endpoints
+        };
     }
 
     private static SharedRoot? ResolveRoot(ServerStore store, string? rootId)
@@ -965,6 +1482,14 @@ public static class LanFileServerEndpoints
     private static string LocalBaseUrl(int port)
     {
         return $"http://{NetworkHelpers.GetLocalIPv4()}:{port}";
+    }
+
+    private static string TempShareBaseUrl(ServerStore store)
+    {
+        var config = store.Snapshot();
+        string host = NetworkHelpers.GetLocalIPv4();
+        var network = NetworkPayload(store, config, host);
+        return network.tempShareBaseUrl;
     }
 
     private static string TempShareUrl(string baseUrl, TempShare share)

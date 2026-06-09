@@ -56,6 +56,9 @@ public sealed class ServerConfig
     /// <summary>HTTP port used by the local backend.</summary>
     public int Port { get; set; } = 5000;
 
+    /// <summary>HTTP/HTTPS and certificate settings used by LAN clients.</summary>
+    public NetworkSecurityConfig NetworkSecurity { get; set; } = new();
+
     /// <summary>Configured folders exposed through file-management APIs.</summary>
     public List<SharedRoot> SharedRoots { get; set; } = new();
 
@@ -67,6 +70,77 @@ public sealed class ServerConfig
 
     /// <summary>Recent audit log entries for administration and file access.</summary>
     public List<AccessLogEntry> AccessLogs { get; set; } = new();
+}
+
+/// <summary>Network and certificate settings for HTTP, self-signed HTTPS, and future domain certificates.</summary>
+public sealed class NetworkSecurityConfig
+{
+    /// <summary>Whether the plain HTTP listener is enabled for admin pages and temporary share QR codes.</summary>
+    public bool EnableHttp { get; set; } = true;
+
+    /// <summary>Whether the HTTPS listener is enabled for paired app traffic.</summary>
+    public bool EnableHttps { get; set; } = true;
+
+    /// <summary>HTTPS port used by mobile apps when certificate pinning is enabled.</summary>
+    public int HttpsPort { get; set; } = AppPaths.DefaultHttpsPort;
+
+    /// <summary>Certificate mode: selfsigned for local generated certs, or pfx for future official certificates.</summary>
+    public string HttpsMode { get; set; } = HttpsModes.SelfSigned;
+
+    /// <summary>PFX certificate path used when HttpsMode is pfx.</summary>
+    public string? PfxPath { get; set; }
+
+    /// <summary>PFX password used when HttpsMode is pfx. Prefer filling this through a local secret store later.</summary>
+    public string? PfxPassword { get; set; }
+
+    /// <summary>Public HTTPS base URL, such as https://files.example.com, reserved for formal deployments.</summary>
+    public string? PublicHttpsBaseUrl { get; set; }
+
+    /// <summary>Public HTTP base URL, reserved for reverse proxy or intranet DNS deployments.</summary>
+    public string? PublicHttpBaseUrl { get; set; }
+
+    /// <summary>Future endpoint mappings for sites that expose different API groups under different domains.</summary>
+    public List<NetworkEndpointMapping> Endpoints { get; set; } = new();
+}
+
+/// <summary>Supported HTTPS certificate modes.</summary>
+public static class HttpsModes
+{
+    /// <summary>Do not configure an HTTPS listener.</summary>
+    public const string Disabled = "disabled";
+
+    /// <summary>Use a Windows-generated self-signed certificate and app-side fingerprint pinning.</summary>
+    public const string SelfSigned = "selfsigned";
+
+    /// <summary>Use a configured PFX certificate, usually issued for a real domain.</summary>
+    public const string Pfx = "pfx";
+
+    /// <summary>Normalizes a raw HTTPS mode string.</summary>
+    public static string Normalize(string? mode)
+    {
+        return mode?.Trim().ToLowerInvariant() switch
+        {
+            Disabled => Disabled,
+            Pfx => Pfx,
+            _ => SelfSigned
+        };
+    }
+}
+
+/// <summary>Future domain mapping for API groups or deployment sites.</summary>
+public sealed class NetworkEndpointMapping
+{
+    /// <summary>Purpose of this endpoint, such as app, admin, temp-share, api, or reverse-proxy.</summary>
+    public string Purpose { get; set; } = "";
+
+    /// <summary>Base URL exposed to clients for this purpose.</summary>
+    public string BaseUrl { get; set; } = "";
+
+    /// <summary>Certificate fingerprint or certificate name expected for this mapping.</summary>
+    public string? CertificateFingerprint { get; set; }
+
+    /// <summary>Free-form note for future maintainers.</summary>
+    public string? Note { get; set; }
 }
 
 /// <summary>A configured physical folder that can be exposed to authorized clients.</summary>
@@ -318,6 +392,37 @@ public sealed class DeviceUpdateRequest
 {
     /// <summary>New advertised server/device name.</summary>
     public string? ServerName { get; set; }
+}
+
+/// <summary>Request body for changing HTTP/HTTPS ports and certificate settings.</summary>
+public sealed class NetworkSecurityUpdateRequest
+{
+    /// <summary>Whether to keep HTTP enabled for admin pages and temporary shares.</summary>
+    public bool? EnableHttp { get; set; }
+
+    /// <summary>Whether to enable the HTTPS listener.</summary>
+    public bool? EnableHttps { get; set; }
+
+    /// <summary>Replacement HTTPS port. Restart is required after changing it.</summary>
+    public int? HttpsPort { get; set; }
+
+    /// <summary>Replacement HTTPS mode: selfsigned, pfx, or disabled.</summary>
+    public string? HttpsMode { get; set; }
+
+    /// <summary>PFX certificate path for formal certificate deployments.</summary>
+    public string? PfxPath { get; set; }
+
+    /// <summary>PFX certificate password for formal certificate deployments.</summary>
+    public string? PfxPassword { get; set; }
+
+    /// <summary>Public HTTPS base URL reserved for domain or reverse-proxy deployments.</summary>
+    public string? PublicHttpsBaseUrl { get; set; }
+
+    /// <summary>Public HTTP base URL reserved for domain or reverse-proxy deployments.</summary>
+    public string? PublicHttpBaseUrl { get; set; }
+
+    /// <summary>Optional replacement endpoint mappings.</summary>
+    public List<NetworkEndpointMapping>? Endpoints { get; set; }
 }
 
 /// <summary>Request body for adding a shared root from the admin UI.</summary>

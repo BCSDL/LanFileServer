@@ -45,15 +45,37 @@ public sealed class DiscoveryBroadcastService : BackgroundService
     private async Task BroadcastOnce(CancellationToken cancellationToken)
     {
         var config = _store.Snapshot();
+        string host = NetworkHelpers.GetLocalIPv4();
+        var certificate = CertificateHelpers.GetHttpsCertificateInfo(_store);
+        bool httpsAvailable = config.NetworkSecurity.EnableHttps &&
+            !string.Equals(config.NetworkSecurity.HttpsMode, HttpsModes.Disabled, StringComparison.OrdinalIgnoreCase) &&
+            certificate.Available;
         var payload = new
         {
             scheme = "lan-file-access",
             version = config.Version,
             deviceId = config.ServerId,
             deviceName = config.ServerName,
-            host = NetworkHelpers.GetLocalIPv4(),
+            host,
             port = config.Port,
-            discoveryPort = BroadcastPort
+            discoveryPort = BroadcastPort,
+            http = new
+            {
+                enabled = config.NetworkSecurity.EnableHttp,
+                port = config.Port,
+                baseUrl = $"http://{host}:{config.Port}"
+            },
+            https = new
+            {
+                enabled = httpsAvailable,
+                port = config.NetworkSecurity.HttpsPort,
+                mode = config.NetworkSecurity.HttpsMode,
+                baseUrl = $"https://{host}:{config.NetworkSecurity.HttpsPort}",
+                certificateFingerprint = certificate.FingerprintSha256
+            },
+            preferredAppBaseUrl = httpsAvailable
+                ? $"https://{host}:{config.NetworkSecurity.HttpsPort}"
+                : $"http://{host}:{config.Port}"
         };
 
         byte[] data = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payload));

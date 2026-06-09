@@ -1,25 +1,28 @@
 namespace LanFileServer;
 
 /// <summary>
-/// Centralizes install, configuration, and executable paths used by the desktop UI and Windows service.
+/// 集中管理安装目录、配置目录、证书目录和当前可执行文件路径。
 /// </summary>
 public static class AppPaths
 {
-    /// <summary>The Windows service name registered by the installer.</summary>
+    /// <summary>Windows 服务注册时使用的服务名。</summary>
     public const string ServiceName = "LanFileServer";
 
-    /// <summary>The display name shown in Windows Services.</summary>
+    /// <summary>Windows 服务管理器里显示的服务名称。</summary>
     public const string DisplayName = "LanFileServer 局域网安全文件服务";
 
-    /// <summary>The default HTTP port used when no saved configuration exists.</summary>
+    /// <summary>没有保存配置时使用的默认 HTTP 端口。</summary>
     public const int DefaultPort = 5000;
 
-    /// <summary>The ProgramData folder where installed app data is stored.</summary>
+    /// <summary>没有保存配置时使用的默认 HTTPS 端口。</summary>
+    public const int DefaultHttpsPort = 5443;
+
+    /// <summary>安装后用于保存运行数据的 ProgramData 根目录。</summary>
     public static string InstallRoot =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "LanFileServer");
 
     /// <summary>
-    /// Gets the directory that stores runtime configuration, honoring LANFILESERVER_CONFIG_DIR when set.
+    /// 获取运行配置目录；如果设置了 LANFILESERVER_CONFIG_DIR，会优先使用该目录。
     /// </summary>
     public static string ConfigDirectory
     {
@@ -47,10 +50,24 @@ public static class AppPaths
         }
     }
 
-    /// <summary>The full path to the persisted JSON configuration file.</summary>
+    /// <summary>保存 JSON 配置文件的完整路径。</summary>
     public static string ConfigPath => Path.Combine(ConfigDirectory, "lanfileserver.config.json");
 
-    /// <summary>The current executable path used for service registration and relaunching elevated commands.</summary>
+    /// <summary>保存 HTTPS 证书文件的目录。</summary>
+    public static string CertificateDirectory
+    {
+        get
+        {
+            string path = Path.Combine(ConfigDirectory, "certificates");
+            Directory.CreateDirectory(path);
+            return path;
+        }
+    }
+
+    /// <summary>默认自签名 HTTPS 证书的 PFX 文件路径。</summary>
+    public static string SelfSignedCertificatePath => Path.Combine(CertificateDirectory, "lanfileserver-selfsigned.pfx");
+
+    /// <summary>当前可执行文件路径，用于注册服务或重新以管理员权限启动。</summary>
     public static string CurrentExePath =>
         Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "LanFileServer.exe");
 }

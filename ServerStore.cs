@@ -64,6 +64,43 @@ public sealed class ServerStore
         }
     }
 
+    /// <summary>The HTTPS port loaded from the network security configuration.</summary>
+    public int HttpsPort
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _config.NetworkSecurity.HttpsPort;
+            }
+        }
+    }
+
+    /// <summary>Returns true when the HTTP listener should be configured on startup.</summary>
+    public bool IsHttpEnabled
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _config.NetworkSecurity.EnableHttp || !IsHttpsEnabled;
+            }
+        }
+    }
+
+    /// <summary>Returns true when HTTPS should be configured on startup.</summary>
+    public bool IsHttpsEnabled
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _config.NetworkSecurity.EnableHttps &&
+                    !string.Equals(_config.NetworkSecurity.HttpsMode, HttpsModes.Disabled, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+    }
+
     /// <summary>Authenticates an HTTP request against the admin token or paired client token hashes.</summary>
     public AuthContext Authenticate(HttpRequest request)
     {
@@ -143,6 +180,71 @@ public sealed class ServerStore
 
             SaveLocked();
             return Snapshot();
+        }
+    }
+
+    /// <summary>Updates HTTP/HTTPS and certificate settings stored for the next service restart.</summary>
+    public NetworkSecurityConfig UpdateNetworkSecurity(NetworkSecurityUpdateRequest request)
+    {
+        lock (_sync)
+        {
+            var settings = _config.NetworkSecurity;
+            if (request.EnableHttp.HasValue)
+            {
+                settings.EnableHttp = request.EnableHttp.Value;
+            }
+
+            if (request.EnableHttps.HasValue)
+            {
+                settings.EnableHttps = request.EnableHttps.Value;
+            }
+
+            if (request.HttpsPort.HasValue)
+            {
+                settings.HttpsPort = NormalizePort(request.HttpsPort.Value, AppPaths.DefaultHttpsPort);
+            }
+
+            if (!string.IsNullOrWhiteSpace(request.HttpsMode))
+            {
+                settings.HttpsMode = HttpsModes.Normalize(request.HttpsMode);
+            }
+
+            if (request.PfxPath != null)
+            {
+                settings.PfxPath = string.IsNullOrWhiteSpace(request.PfxPath) ? null : request.PfxPath.Trim();
+            }
+
+            if (request.PfxPassword != null)
+            {
+                settings.PfxPassword = request.PfxPassword;
+            }
+
+            if (request.PublicHttpsBaseUrl != null)
+            {
+                settings.PublicHttpsBaseUrl = NormalizeOptionalUrl(request.PublicHttpsBaseUrl);
+            }
+
+            if (request.PublicHttpBaseUrl != null)
+            {
+                settings.PublicHttpBaseUrl = NormalizeOptionalUrl(request.PublicHttpBaseUrl);
+            }
+
+            if (request.Endpoints != null)
+            {
+                settings.Endpoints = request.Endpoints
+                    .Where(endpoint => !string.IsNullOrWhiteSpace(endpoint.Purpose) && !string.IsNullOrWhiteSpace(endpoint.BaseUrl))
+                    .Select(endpoint => new NetworkEndpointMapping
+                    {
+                        Purpose = endpoint.Purpose.Trim(),
+                        BaseUrl = endpoint.BaseUrl.Trim(),
+                        CertificateFingerprint = string.IsNullOrWhiteSpace(endpoint.CertificateFingerprint) ? null : endpoint.CertificateFingerprint.Trim(),
+                        Note = string.IsNullOrWhiteSpace(endpoint.Note) ? null : endpoint.Note.Trim()
+                    })
+                    .ToList();
+            }
+
+            SaveLocked();
+            return settings;
         }
     }
 
@@ -771,6 +873,19 @@ public sealed class ServerStore
             config.Port = 5000;
         }
 
+        config.NetworkSecurity ??= new NetworkSecurityConfig();
+        config.NetworkSecurity.EnableHttp = true;
+        config.NetworkSecurity.HttpsPort = NormalizePort(config.NetworkSecurity.HttpsPort, AppPaths.DefaultHttpsPort);
+        config.NetworkSecurity.HttpsMode = HttpsModes.Normalize(config.NetworkSecurity.HttpsMode);
+        if (string.Equals(config.NetworkSecurity.HttpsMode, HttpsModes.Disabled, StringComparison.OrdinalIgnoreCase))
+        {
+            config.NetworkSecurity.EnableHttps = false;
+        }
+
+        config.NetworkSecurity.PublicHttpsBaseUrl = NormalizeOptionalUrl(config.NetworkSecurity.PublicHttpsBaseUrl);
+        config.NetworkSecurity.PublicHttpBaseUrl = NormalizeOptionalUrl(config.NetworkSecurity.PublicHttpBaseUrl);
+        config.NetworkSecurity.Endpoints ??= new List<NetworkEndpointMapping>();
+
         config.SharedRoots ??= new List<SharedRoot>();
         config.Clients ??= new List<AuthorizedClient>();
         config.TempShares ??= new List<TempShare>();
@@ -803,5 +918,15 @@ public sealed class ServerStore
     private void SaveLocked()
     {
         File.WriteAllText(ConfigPath, JsonSerializer.Serialize(_config, _jsonOptions));
+    }
+
+    private static int NormalizePort(int port, int fallback)
+    {
+        return port is >= 1 and <= 65535 ? port : fallback;
+    }
+
+    private static string? NormalizeOptionalUrl(string? value)
+    {
+        return string.IsNullOrWhiteSpace(value) ? null : value.Trim().TrimEnd('/');
     }
 }
