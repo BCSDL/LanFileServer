@@ -166,8 +166,11 @@ public static class HtmlPages
         th { background: var(--header-bg); color: var(--header-text); font-size: 12px; }
         tr.selected td { background: var(--soft); }
         .table-wrap { overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
-        .name-btn { border: 0; background: transparent; color: var(--link); padding: 0; min-height: 0; text-align: left; white-space: normal; }
+        .name-btn { border: 0; background: transparent; color: var(--link); padding: 0; min-height: 0; text-align: left; white-space: normal; text-decoration: underline; }
         .qr { width: 220px; height: 220px; image-rendering: pixelated; border: 1px solid var(--line); border-radius: 8px; background: var(--qr-bg); padding: 8px; }
+        .pair-qr-panel { max-width: 560px; }
+        .pair-qr { width: min(520px, 100%); height: auto; aspect-ratio: 1; padding: 12px; }
+        .qr-action-row { margin-top: 8px; }
         .two-col { display: grid; grid-template-columns: 260px 1fr; gap: 12px; align-items: start; }
         .pairing-layout { grid-template-columns: 1fr; }
         .pair-requests-wrap { overflow: visible; }
@@ -190,6 +193,15 @@ public static class HtmlPages
         .compact-table th, .compact-table td { padding: 6px 8px; }
         .share-title, .share-path { display: block; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; word-break: normal; }
         th.sortable { cursor: pointer; user-select: none; }
+        [hidden] { display: none !important; }
+        .modal-backdrop { position: fixed; inset: 0; z-index: 50; display: flex; align-items: center; justify-content: center; padding: 24px; background: rgba(5, 10, 15, 0.72); }
+        .modal { width: min(960px, 100%); max-height: min(88vh, 840px); overflow: hidden; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 18px 52px rgba(0, 0, 0, 0.28); display: flex; flex-direction: column; }
+        .modal-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border-bottom: 1px solid var(--line); }
+        .modal-header h2 { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .modal-body { padding: 14px; overflow: auto; }
+        .modal-body img { display: block; max-width: 100%; max-height: 72vh; margin: 0 auto; object-fit: contain; background: var(--qr-bg); }
+        .modal-body iframe { width: 100%; height: 72vh; border: 0; background: var(--qr-bg); }
+        .modal-body pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: Consolas, "Cascadia Mono", monospace; font-size: 13px; line-height: 1.55; }
         @media (max-width: 900px) { .grid, .two-col { grid-template-columns: 1fr; } header { align-items: stretch; } input, select, button { flex: 1 1 130px; min-width: 0; } }
     </style>
 </head>
@@ -306,10 +318,13 @@ public static class HtmlPages
         <div class="panel">
             <h2>设备配对二维码</h2>
             <div class="two-col pairing-layout">
-                <div>
+                <div class="pair-qr-panel">
                     <button id="make-pair" class="primary">生成配对二维码</button>
                     <p class="muted">二维码有效期 2 分钟。客户端扫码后，下面会出现待确认请求。</p>
-                    <img id="pair-qr" class="qr" alt="配对二维码" hidden>
+                    <img id="pair-qr" class="qr pair-qr" alt="配对二维码" hidden>
+                    <div class="qr-action-row">
+                        <button id="open-pair-qr" hidden>放大查看</button>
+                    </div>
                     <p id="pair-code" class="muted"></p>
                 </div>
                 <div class="table-wrap pair-requests-wrap">
@@ -370,6 +385,16 @@ public static class HtmlPages
     </section>
 </main>
 
+<div id="preview-modal" class="modal-backdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="preview-title">
+        <div class="modal-header">
+            <h2 id="preview-title">预览</h2>
+            <button id="preview-close">关闭</button>
+        </div>
+        <div id="preview-body" class="modal-body"></div>
+    </div>
+</div>
+
 <script>
 const urlParams = new URLSearchParams(location.search);
 const tokenFromUrl = urlParams.get('token');
@@ -392,7 +417,8 @@ const state = {
     shareTotalPages: 1,
     logPage: 1,
     logTotalPages: 1,
-    pendingRootPickerSignature: ''
+    pendingRootPickerSignature: '',
+    previewObjectUrl: ''
 };
 const $ = id => document.getElementById(id);
 const savedTheme = localStorage.getItem('lan-theme-mode') || 'auto';
@@ -459,6 +485,107 @@ function escapeHtml(value) {
         '"': '&quot;',
         "'": '&#39;'
     }[char]));
+}
+
+function fileApiUrl(endpoint, file, extra = {}) {
+    const params = new URLSearchParams({
+        rootId: file.rootId,
+        path: file.path,
+        ...extra
+    });
+    return `${endpoint}?${params}`;
+}
+
+function isImageFile(name) {
+    return /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(name || '');
+}
+
+function isTextPreviewFile(name) {
+    return /\.(txt|log|md|csv|json|xml|html?|css|js|ts|cs|ps1|cmd|bat|ini|conf|config|yml|yaml)$/i.test(name || '');
+}
+
+function isPdfFile(name) {
+    return /\.pdf$/i.test(name || '');
+}
+
+function clearPreviewObjectUrl() {
+    if (state.previewObjectUrl) {
+        URL.revokeObjectURL(state.previewObjectUrl);
+        state.previewObjectUrl = '';
+    }
+}
+
+function showPreview(title, content) {
+    $('preview-title').textContent = title || '预览';
+    $('preview-body').innerHTML = '';
+    $('preview-body').appendChild(content);
+    $('preview-modal').hidden = false;
+}
+
+function closePreview() {
+    $('preview-modal').hidden = true;
+    $('preview-body').innerHTML = '';
+    clearPreviewObjectUrl();
+}
+
+async function authorizedObjectUrl(url) {
+    const res = await fetch(url, { headers: headers() });
+    if (!res.ok) throw new Error(await res.text());
+    return URL.createObjectURL(await res.blob());
+}
+
+async function openFileInNewTab(file) {
+    const popup = window.open('', '_blank');
+    try {
+        const objectUrl = await authorizedObjectUrl(fileApiUrl('/api/view', file));
+        if (popup) {
+            popup.location.href = objectUrl;
+        } else {
+            window.open(objectUrl, '_blank');
+        }
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 300000);
+    } catch (error) {
+        if (popup) popup.close();
+        throw error;
+    }
+}
+
+async function previewFile(file) {
+    if (file.type === 'folder') return;
+    clearPreviewObjectUrl();
+    status('正在加载预览...');
+
+    if (isImageFile(file.name)) {
+        state.previewObjectUrl = await authorizedObjectUrl(fileApiUrl('/api/stream', file));
+        const img = document.createElement('img');
+        img.src = state.previewObjectUrl;
+        img.alt = file.name;
+        showPreview(file.name, img);
+        status('预览已打开。');
+        return;
+    }
+
+    if (isPdfFile(file.name)) {
+        state.previewObjectUrl = await authorizedObjectUrl(fileApiUrl('/api/stream', file));
+        const frame = document.createElement('iframe');
+        frame.src = state.previewObjectUrl;
+        frame.title = file.name;
+        showPreview(file.name, frame);
+        status('预览已打开。');
+        return;
+    }
+
+    if (isTextPreviewFile(file.name)) {
+        const data = await api(fileApiUrl('/api/preview/text', file, { maxChars: '12000' }), { headers: headers() });
+        const pre = document.createElement('pre');
+        pre.textContent = data.text + (data.truncated ? '\n\n...内容较长，预览已截断。' : '');
+        showPreview(file.name, pre);
+        status('预览已打开。');
+        return;
+    }
+
+    await openFileInNewTab(file);
+    status('文件已在新标签页打开。');
 }
 
 function parentPath(path) {
@@ -625,11 +752,16 @@ function renderFiles(pageResult = null) {
         tr.dataset.key = key;
         const fileName = escapeHtml(file.name);
         const name = file.type === 'folder'
-            ? `<button class="name-btn">${fileName}</button>`
-            : `<a href="/api/view?rootId=${encodeURIComponent(file.rootId)}&path=${encodeURIComponent(file.path)}" target="_blank">${fileName}</a>`;
+            ? `<button class="name-btn" type="button">${fileName}</button>`
+            : `<button class="name-btn" type="button" title="点击预览或打开">${fileName}</button>`;
         tr.innerHTML = `<td><input type="checkbox"></td><td>${name}</td><td>${file.type === 'folder' ? '文件夹' : '文件'}</td><td>${fmtSize(file.size)}</td><td>${fmtTime(file.modifiedTime)}</td>`;
         tr.querySelector('input').onchange = e => { e.target.checked ? state.selected.add(key) : state.selected.delete(key); updateSelection(); };
-        if (file.type === 'folder') tr.querySelector('.name-btn').onclick = () => { state.filePage = 1; loadFiles(file.path); };
+        const nameButton = tr.querySelector('.name-btn');
+        if (file.type === 'folder') {
+            nameButton.onclick = () => { state.filePage = 1; loadFiles(file.path); };
+        } else {
+            nameButton.onclick = () => previewFile(file).catch(e => status(e.message, false));
+        }
         $('files').appendChild(tr);
     }
     if (state.files.length === 0) $('files').innerHTML = '<tr><td colspan="5" class="muted">当前文件夹为空。</td></tr>';
@@ -929,11 +1061,28 @@ $('temp-share').onclick = async () => {
     } catch (e) { status(e.message, false); }
 };
 
+function openPairQrPreview() {
+    const src = $('pair-qr').src;
+    if (!src) return;
+    clearPreviewObjectUrl();
+    const img = document.createElement('img');
+    img.src = src;
+    img.alt = '配对二维码';
+    showPreview('配对二维码', img);
+}
+
+$('preview-close').onclick = closePreview;
+$('preview-modal').onclick = e => { if (e.target === $('preview-modal')) closePreview(); };
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('preview-modal').hidden) closePreview(); });
+$('open-pair-qr').onclick = openPairQrPreview;
+$('pair-qr').onclick = openPairQrPreview;
+
 $('make-pair').onclick = async () => {
     try {
         const r = await api('/api/admin/pairing/start', { method: 'POST', headers: headers() });
         $('pair-qr').src = r.qrDataUrl;
         $('pair-qr').hidden = false;
+        $('open-pair-qr').hidden = false;
         $('pair-code').textContent = `配对码：${r.pairCode}，有效至 ${fmtTime(r.expiresAt)}`;
         status('配对二维码已生成。');
     } catch (e) { status(e.message, false); }

@@ -3,16 +3,16 @@ using QRCoder;
 namespace LanFileServer;
 
 /// <summary>
-/// Creates QR code images used for device pairing and temporary download links.
+/// 生成设备配对和临时分享使用的二维码图片。
 /// </summary>
 public static class QrCodeHelpers
 {
-    /// <summary>Encodes a text payload as a PNG data URL suitable for browser or WinForms display.</summary>
+    /// <summary>把文本内容编码成适合浏览器或 WinForms 显示的 PNG data URL。</summary>
     public static string ToDataUrl(string payload)
     {
         using var qrGenerator = new QRCodeGenerator();
-        using var qrCodeData = qrGenerator.CreateQrCode(payload, QRCodeGenerator.ECCLevel.Q);
+        using var qrCodeData = qrGenerator.CreateQrCode(payload, QRCodeGenerator.ECCLevel.M);
         using var qrCode = new PngByteQRCode(qrCodeData);
-        return $"data:image/png;base64,{Convert.ToBase64String(qrCode.GetGraphic(8))}";
+        return $"data:image/png;base64,{Convert.ToBase64String(qrCode.GetGraphic(14))}";
     }
 }
