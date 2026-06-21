@@ -45,16 +45,24 @@ public static class HtmlPages
     /// <summary>Returns the browser page for a temporary share link.</summary>
     public static string TempShare(TempShare share)
     {
-        string rows = string.Join("", share.Items.Select(item =>
+        string rows = string.Join("", share.Items.Select((item, index) =>
         {
             string name = TempShareItemDisplayName(item);
             string href = $"/share/{Uri.EscapeDataString(share.Id)}/download?key={Uri.EscapeDataString(share.Key)}&rootId={Uri.EscapeDataString(item.RootId)}&path={Uri.EscapeDataString(item.Path)}";
+            string encodedName = HtmlEncoder.Default.Encode(name);
+            string encodedHref = HtmlEncoder.Default.Encode(href);
             return $"""
-            <li><span>{HtmlEncoder.Default.Encode(name)}</span><a href="{href}">下载</a></li>
+            <li>
+                <label class="item-select" for="share-item-{index}">
+                    <input id="share-item-{index}" class="item-check" type="checkbox" data-url="{encodedHref}" checked>
+                    <span>{encodedName}</span>
+                </label>
+                <a href="{encodedHref}">下载</a>
+            </li>
             """;
         }));
         string downloadAll = share.Items.Count > 1
-            ? $"""<a class="download-all" href="/share/{Uri.EscapeDataString(share.Id)}/download-all?key={Uri.EscapeDataString(share.Key)}">全部打包下载</a>"""
+            ? $"""<a class="download-all" href="/share/{Uri.EscapeDataString(share.Id)}/download-all?key={Uri.EscapeDataString(share.Key)}">全部打包 ZIP</a>"""
             : "";
         int remainingDownloads = Math.Max(share.MaxDownloads - share.DownloadCount, 0);
 
@@ -70,12 +78,21 @@ public static class HtmlPages
         main { max-width: 820px; margin: 0 auto; padding: 28px 18px; }
         h1 { font-size: 24px; margin: 0 0 8px; }
         .muted { color: #667085; }
-        ul { list-style: none; padding: 0; margin: 18px 0 0; border: 1px solid #dfe3e8; border-radius: 8px; overflow: hidden; background: #fff; }
+        .actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 16px; }
+        .select-all, .item-select { display: flex; align-items: center; gap: 10px; min-width: 0; }
+        .select-all { min-height: 38px; }
+        input[type="checkbox"] { width: 18px; height: 18px; margin: 0; accent-color: #0f766e; flex: 0 0 auto; }
+        button, .download-all { min-height: 38px; border: 1px solid #0f766e; border-radius: 6px; padding: 0 13px; font: inherit; font-weight: 650; cursor: pointer; }
+        button { background: #0f766e; color: #fff; }
+        button:disabled { border-color: #cbd2dc; background: #e7ebf0; color: #7b8794; cursor: default; }
+        ul { list-style: none; padding: 0; margin: 14px 0 0; border: 1px solid #dfe3e8; border-radius: 8px; overflow: hidden; background: #fff; }
         li { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 14px; border-bottom: 1px solid #edf0f3; }
         li:last-child { border-bottom: 0; }
         a { color: #0f766e; font-weight: 650; text-decoration: none; white-space: nowrap; }
-        .download-all { display: inline-flex; margin-top: 8px; padding: 9px 12px; border: 1px solid #0f766e; border-radius: 6px; }
-        span { word-break: break-all; }
+        .download-all { display: inline-flex; align-items: center; background: #fff; }
+        .item-select span { word-break: break-all; }
+        #selection-status { margin-left: auto; }
+        @media (max-width: 560px) { #selection-status { width: 100%; margin-left: 0; } li { align-items: flex-start; } }
     </style>
 </head>
 <body>
@@ -83,11 +100,61 @@ public static class HtmlPages
         <h1>{{HtmlEncoder.Default.Encode(share.Name)}}</h1>
         <p class="muted">此链接将在 {{share.ExpiresAt.ToLocalTime():yyyy-MM-dd HH:mm:ss}} 过期。</p>
         <p class="muted">剩余下载次数：{{remainingDownloads}} / {{share.MaxDownloads}}</p>
-        {{downloadAll}}
+        <div class="actions">
+            <label class="select-all"><input id="select-all" type="checkbox" checked>全选</label>
+            <button id="download-selected" type="button">直接下载所选</button>
+            {{downloadAll}}
+            <span id="selection-status" class="muted"></span>
+        </div>
         <ul>
             {{rows}}
         </ul>
     </main>
+    <script>
+        const remainingDownloads = {{remainingDownloads}};
+        const itemChecks = [...document.querySelectorAll('.item-check')];
+        const selectAll = document.getElementById('select-all');
+        const downloadSelected = document.getElementById('download-selected');
+        const selectionStatus = document.getElementById('selection-status');
+
+        function updateSelection() {
+            const selectedCount = itemChecks.filter(item => item.checked).length;
+            selectAll.checked = selectedCount === itemChecks.length;
+            selectAll.indeterminate = selectedCount > 0 && selectedCount < itemChecks.length;
+            downloadSelected.disabled = selectedCount === 0;
+            downloadSelected.textContent = `直接下载所选 (${selectedCount})`;
+            selectionStatus.textContent = `剩余下载次数：${remainingDownloads}`;
+        }
+
+        selectAll.addEventListener('change', () => {
+            for (const item of itemChecks) item.checked = selectAll.checked;
+            updateSelection();
+        });
+
+        for (const item of itemChecks) item.addEventListener('change', updateSelection);
+
+        downloadSelected.addEventListener('click', () => {
+            const selected = itemChecks.filter(item => item.checked);
+            if (selected.length === 0) return;
+            if (selected.length > remainingDownloads) {
+                alert(`剩余下载次数只有 ${remainingDownloads} 次，请减少选择数量。`);
+                return;
+            }
+
+            for (const item of selected) {
+                const anchor = document.createElement('a');
+                anchor.href = item.dataset.url;
+                anchor.hidden = true;
+                document.body.appendChild(anchor);
+                anchor.click();
+                anchor.remove();
+            }
+
+            selectionStatus.textContent = `已启动 ${selected.length} 个下载任务`;
+        });
+
+        updateSelection();
+    </script>
 </body>
 </html>
 """;

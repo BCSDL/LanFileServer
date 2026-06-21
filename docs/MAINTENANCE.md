@@ -90,6 +90,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\New-Packages.ps1
 - 新增 API 时，在 `LanFileServerEndpoints.cs` 中保持认证逻辑清晰：管理接口必须检查 `auth.IsAdmin`，文件读写接口必须检查 `CanRead` / `CanWrite`。
 - 涉及真实文件路径时必须经过 `SafePath`，不要直接拼接用户传入路径。
 - 临时分享是操作者主动生成的一次性随机链接，只保留 token、过期时间和撤销作为主要边界；不要在创建阶段阻止系统路径或暂时不可见的路径。
+- 临时分享页提供两种多文件方式：`全部打包 ZIP` 会在服务端压缩并按一次下载计数；`直接下载所选` 会为每个勾选项目建立独立下载，每个项目各消耗一次下载次数。浏览器可能要求用户允许同一站点自动下载多个文件。
 - 敏感二维码不作为长期凭据：配对二维码只能被一个客户端请求占用，批准或拒绝后失效；临时分享二维码受有效期、最大下载次数和手动撤销共同限制。
 - 临时分享二维码继续走 HTTP；App 长期配对和后续访问优先走自签名 HTTPS，并由移动端保存 `/api/device` 或配对二维码中的证书 SHA-256 指纹。
 - 正式商用证书暂时通过 `NetworkSecurityConfig` 的 PFX、公开域名和端点映射字段预留；端口或证书变更后需要重启服务。
@@ -97,6 +98,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\New-Packages.ps1
 - 配对前客户端没有 token，因此配对阶段使用 `GET /api/pair/events?requestId=...` 监听 `pair.status`，收到批准后再调用 `/api/pair/status` 取 token。
 - 当前事件类型包括 `device.updated`、`network-security.changed`、`roots.changed`、`files.changed`、`pair.requested`、`pair.status`、`clients.changed`、`temp-shares.changed`。
 - 移动端预览可使用 `GET /api/preview/text` 获取文本摘要、`GET /api/thumbnail` 获取图片缩略图、`GET /api/stream` 做音视频或 PDF 的 range 流式读取。
+- 移动端写操作使用 `POST /api/upload`、`POST /api/files/delete` 和 `POST /api/files/rename`；三者都要求客户端与共享根目录同时具有写权限，且禁止删除或重命名共享根目录本身。
 - 新增 Windows 注册表或服务逻辑时，必须同步检查安装和卸载路径。
 - 改动安装脚本后先运行 `LanFileServer.Check.cmd`，避免再次出现脚本编码或语法错误。
 

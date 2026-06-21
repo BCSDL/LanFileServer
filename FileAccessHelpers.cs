@@ -64,6 +64,17 @@ public static class FileAccessHelpers
         return path.Replace('\\', '/').Trim().TrimStart('/');
     }
 
+    /// <summary>Validates and trims a single file-system entry name without accepting a path.</summary>
+    public static bool TryNormalizeEntryName(string? value, out string normalizedName)
+    {
+        normalizedName = value?.Trim() ?? "";
+        return !string.IsNullOrWhiteSpace(normalizedName) &&
+               normalizedName is not "." and not ".." &&
+               !normalizedName.EndsWith('.') &&
+               normalizedName.IndexOfAny(Path.GetInvalidFileNameChars()) < 0 &&
+               string.Equals(normalizedName, Path.GetFileName(normalizedName), StringComparison.Ordinal);
+    }
+
     /// <summary>Converts a physical path under a shared root into the virtual API path used by clients.</summary>
     public static string ToVirtualPath(string root, string fullPath)
     {

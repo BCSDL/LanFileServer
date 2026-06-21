@@ -8,7 +8,7 @@ public static class Permissions
     /// <summary>Allows clients to list and download shared files.</summary>
     public const string ReadOnly = "readonly";
 
-    /// <summary>Allows clients to list, download, upload, and delete shared files.</summary>
+    /// <summary>Allows clients to list, download, upload, rename, and delete shared files.</summary>
     public const string ReadWrite = "readwrite";
 
     /// <summary>Allows full local administrative access.</summary>
@@ -456,6 +456,19 @@ public sealed class BatchFileRequest
 {
     /// <summary>Selected files or folders to process.</summary>
     public List<FileSelection> Items { get; set; } = new();
+}
+
+/// <summary>Request body for renaming one file or folder inside a shared root.</summary>
+public sealed class FileRenameRequest
+{
+    /// <summary>Shared-root id containing the source item.</summary>
+    public string? RootId { get; set; }
+
+    /// <summary>Current virtual path under the shared root.</summary>
+    public string? Path { get; set; }
+
+    /// <summary>Replacement file or folder name without directory separators.</summary>
+    public string? NewName { get; set; }
 }
 
 /// <summary>Request body submitted by a client that is trying to pair with the server.</summary>

@@ -41,6 +41,32 @@ public sealed class CoreBehaviorTests
     }
 
     [Fact]
+    public void HtmlPages_TempShareOffersSelectedDirectAndZipDownloads()
+    {
+        var share = new TempShare
+        {
+            Id = "share-test",
+            Key = "secret-key",
+            Name = "测试分享",
+            ExpiresAt = DateTime.UtcNow.AddMinutes(10),
+            MaxDownloads = 5,
+            Items =
+            [
+                new FileSelection { RootId = "root-1", Path = "/first file.txt" },
+                new FileSelection { RootId = "root-1", Path = "/second.png" }
+            ]
+        };
+
+        string html = HtmlPages.TempShare(share);
+
+        Assert.Contains("id=\"download-selected\"", html, StringComparison.Ordinal);
+        Assert.Contains("id=\"select-all\"", html, StringComparison.Ordinal);
+        Assert.Contains("class=\"item-check\"", html, StringComparison.Ordinal);
+        Assert.Contains("全部打包 ZIP", html, StringComparison.Ordinal);
+        Assert.Contains("first%20file.txt", html, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void ServerStore_PairTicketAllowsOnlyOneClientRequest()
     {
         string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
@@ -105,6 +131,23 @@ public sealed class CoreBehaviorTests
                 Directory.Delete(root, recursive: true);
             }
         }
+    }
+
+    [Theory]
+    [InlineData(" report.txt ", true, "report.txt")]
+    [InlineData("", false, "")]
+    [InlineData("..", false, "..")]
+    [InlineData("folder/name.txt", false, "folder/name.txt")]
+    [InlineData("name.", false, "name.")]
+    public void FileAccessHelpers_EntryNameValidationRejectsPathsAndInvalidNames(
+        string raw,
+        bool expected,
+        string normalized)
+    {
+        bool valid = FileAccessHelpers.TryNormalizeEntryName(raw, out string actual);
+
+        Assert.Equal(expected, valid);
+        Assert.Equal(normalized, actual);
     }
 
     [Fact]

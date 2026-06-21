@@ -174,6 +174,9 @@ Authorization: Bearer <token>
 - `GET /api/files`
 - `GET /api/download`
 - `GET /api/view`
+- `POST /api/upload`
+- `POST /api/files/delete`
+- `POST /api/files/rename`
 - `POST /api/download-zip`
 - `GET /api/events`
 - `GET /api/preview/text`

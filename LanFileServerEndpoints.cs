@@ -696,6 +696,7 @@ public static class LanFileServerEndpoints
 
             var deleted = new List<FileSelection>();
             var missing = new List<FileSelection>();
+            var resolvedItems = new List<(FileSelection Item, string FullPath)>();
 
             foreach (var item in items)
             {
@@ -715,7 +716,20 @@ public static class LanFileServerEndpoints
                     return Results.BadRequest(rootMessage);
                 }
 
-                string fullPath = FileAccessHelpers.SafePath(root.PhysicalPath, item.Path);
+                string normalizedPath = FileAccessHelpers.NormalizeRelativePath(item.Path);
+                if (string.IsNullOrWhiteSpace(normalizedPath))
+                {
+                    return Results.BadRequest("不能删除共享根目录");
+                }
+
+                string fullPath = FileAccessHelpers.SafePath(root.PhysicalPath, normalizedPath);
+                resolvedItems.Add((item, fullPath));
+            }
+
+            foreach (var resolved in resolvedItems)
+            {
+                var item = resolved.Item;
+                string fullPath = resolved.FullPath;
                 if (File.Exists(fullPath))
                 {
                     File.Delete(fullPath);
@@ -743,6 +757,94 @@ public static class LanFileServerEndpoints
             }
 
             return Results.Ok(new { message = "批量删除完成", deletedCount = deleted.Count, missingCount = missing.Count, deleted, missing });
+        });
+
+        app.MapPost("/api/files/rename", (HttpRequest request, FileRenameRequest rename) =>
+        {
+            var auth = store.Authenticate(request);
+            var root = ResolveRoot(store, rename.RootId);
+            if (root == null)
+            {
+                return Results.BadRequest("共享路径不存在");
+            }
+
+            if (!CanWrite(auth, root))
+            {
+                return Results.Unauthorized();
+            }
+
+            if (!EnsureRootAllowed(root, out string rootMessage))
+            {
+                return Results.BadRequest(rootMessage);
+            }
+
+            string normalizedSource = FileAccessHelpers.NormalizeRelativePath(rename.Path);
+            if (string.IsNullOrWhiteSpace(normalizedSource))
+            {
+                return Results.BadRequest("不能重命名共享根目录");
+            }
+
+            if (!FileAccessHelpers.TryNormalizeEntryName(rename.NewName, out string newName))
+            {
+                return Results.BadRequest("新名称无效，请勿包含路径分隔符或系统保留字符");
+            }
+
+            string sourcePath = FileAccessHelpers.SafePath(root.PhysicalPath, normalizedSource);
+            bool isFile = File.Exists(sourcePath);
+            bool isDirectory = Directory.Exists(sourcePath);
+            if (!isFile && !isDirectory)
+            {
+                return Results.NotFound("文件或文件夹不存在");
+            }
+
+            string parentRelative = Path.GetDirectoryName(normalizedSource.Replace('/', Path.DirectorySeparatorChar))?
+                .Replace('\\', '/') ?? "";
+            string targetRelative = string.IsNullOrWhiteSpace(parentRelative)
+                ? newName
+                : $"{parentRelative}/{newName}";
+            string targetPath = FileAccessHelpers.SafePath(root.PhysicalPath, targetRelative);
+
+            if (string.Equals(sourcePath, targetPath, StringComparison.Ordinal))
+            {
+                return Results.BadRequest("新名称与当前名称相同");
+            }
+
+            if (!string.Equals(sourcePath, targetPath, StringComparison.OrdinalIgnoreCase) &&
+                (File.Exists(targetPath) || Directory.Exists(targetPath)))
+            {
+                return Results.Conflict("同名文件或文件夹已经存在");
+            }
+
+            try
+            {
+                if (isFile)
+                {
+                    File.Move(sourcePath, targetPath);
+                }
+                else
+                {
+                    Directory.Move(sourcePath, targetPath);
+                }
+            }
+            catch (IOException ex)
+            {
+                return Results.Conflict(ex.Message);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                return Results.BadRequest(ex.Message);
+            }
+
+            string changedPath = FileAccessHelpers.ToVirtualPath(
+                root.PhysicalPath,
+                Path.GetDirectoryName(targetPath) ?? root.PhysicalPath);
+            store.AddLog(request, auth, "rename", $"{root.Id}:{rename.Path}", $"ok:{newName}");
+            PublishFilesChanged(eventHub, "api-rename", root, changedPath, 1);
+            return Results.Ok(new
+            {
+                message = "重命名成功",
+                item = FileAccessHelpers.ToFileItem(root, targetPath)
+            });
         });
 
         app.MapPost("/api/download-zip", (HttpRequest request, BatchFileRequest batch) =>
