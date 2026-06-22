@@ -22,20 +22,21 @@ function Find-SourceDir {
     $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
     $candidates = @(
         (Join-Path $repoRoot "App"),
-        $repoRoot,
         (Join-Path $repoRoot "publish"),
         (Join-Path $repoRoot "publish-output"),
         (Join-Path $repoRoot "dist\LanFileServer"),
         (Join-Path $repoRoot "publish-check2"),
         (Join-Path $repoRoot "publish-check"),
         (Join-Path $repoRoot "bin\Release\net10.0-windows\win-x64\publish"),
-        (Join-Path $repoRoot "bin\Release\net10.0-windows")
+        $repoRoot
     )
 
-    foreach ($candidate in $candidates) {
-        if (Test-Path (Join-Path $candidate "LanFileServer.exe")) {
-            return (Resolve-Path $candidate).Path
-        }
+    $available = @($candidates |
+        Where-Object { Test-Path (Join-Path $_ "LanFileServer.exe") } |
+        Sort-Object { (Get-Item (Join-Path $_ "LanFileServer.exe")).LastWriteTimeUtc } -Descending)
+
+    if ($available.Count -gt 0) {
+        return (Resolve-Path $available[0]).Path
     }
 
     throw "Cannot find LanFileServer.exe. Publish first, or pass -SourceDir <publish-folder>."
@@ -189,26 +190,50 @@ function Copy-AppFiles {
     }
 }
 
-function Get-ConfiguredPort {
+function Get-ConfiguredNetwork {
     param([string]$ConfigDir)
+
+    $result = [PSCustomObject]@{
+        HttpPort = 5000
+        HttpsPort = 5443
+        EnableHttp = $true
+        EnableHttps = $true
+    }
 
     $configPath = Join-Path $ConfigDir "lanfileserver.config.json"
     if (Test-Path -LiteralPath $configPath) {
         try {
             $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
             if ($config.Port -and [int]$config.Port -gt 0) {
-                return [int]$config.Port
+                $result.HttpPort = [int]$config.Port
+            }
+
+            if ($null -ne $config.NetworkSecurity) {
+                $security = $config.NetworkSecurity
+                if ($security.HttpsPort -and [int]$security.HttpsPort -gt 0) {
+                    $result.HttpsPort = [int]$security.HttpsPort
+                }
+                if ($null -ne $security.EnableHttp) {
+                    $result.EnableHttp = [bool]$security.EnableHttp
+                }
+                if ($null -ne $security.EnableHttps) {
+                    $result.EnableHttps = [bool]$security.EnableHttps
+                }
+                if ([string]::Equals([string]$security.HttpsMode, "disabled", [StringComparison]::OrdinalIgnoreCase)) {
+                    $result.EnableHttps = $false
+                }
             }
         } catch {
-            return 5000
+            return $result
         }
     }
 
-    return 5000
+    return $result
 }
 
 function Remove-FirewallRules {
     & netsh.exe advfirewall firewall delete rule name="LanFileServer HTTP" | Out-Null
+    & netsh.exe advfirewall firewall delete rule name="LanFileServer HTTPS" | Out-Null
     & netsh.exe advfirewall firewall delete rule name="LanFileServer Discovery UDP" | Out-Null
     & netsh.exe advfirewall firewall delete rule name="LanFileServer" | Out-Null
 }
@@ -238,11 +263,19 @@ function Invoke-UninstallForUpgrade {
 function Register-FirewallRules {
     param(
         [string]$Exe,
-        [int]$Port
+        [int]$HttpPort,
+        [int]$HttpsPort,
+        [bool]$EnableHttp,
+        [bool]$EnableHttps
     )
 
     Remove-FirewallRules
-    & netsh.exe advfirewall firewall add rule name="LanFileServer HTTP" dir=in action=allow program="$Exe" enable=yes profile=any protocol=TCP localport=$Port remoteip=localsubnet | Out-Null
+    if ($EnableHttp) {
+        & netsh.exe advfirewall firewall add rule name="LanFileServer HTTP" dir=in action=allow program="$Exe" enable=yes profile=any protocol=TCP localport=$HttpPort remoteip=localsubnet | Out-Null
+    }
+    if ($EnableHttps) {
+        & netsh.exe advfirewall firewall add rule name="LanFileServer HTTPS" dir=in action=allow program="$Exe" enable=yes profile=any protocol=TCP localport=$HttpsPort remoteip=localsubnet | Out-Null
+    }
     & netsh.exe advfirewall firewall add rule name="LanFileServer Discovery UDP" dir=in action=allow program="$Exe" enable=yes profile=any protocol=UDP localport=50501 remoteip=localsubnet | Out-Null
 }
 
@@ -260,11 +293,11 @@ Copy-AppFiles $SourceDir $installDir
 
 $exe = Join-Path $installDir "LanFileServer.exe"
 $binPath = '"' + $exe + '" --service'
-$port = Get-ConfiguredPort $configDir
+$network = Get-ConfiguredNetwork $configDir
 
 Run-Sc create LanFileServer binPath= $binPath start= auto DisplayName= "LanFileServer"
 Run-Sc description LanFileServer "LAN file access backend service"
-Register-FirewallRules $exe $port
+Register-FirewallRules $exe $network.HttpPort $network.HttpsPort $network.EnableHttp $network.EnableHttps
 
 $menuTargets = @(
     "HKLM\Software\Classes\*\shell\LanFileServerTempShare",
@@ -292,5 +325,5 @@ Write-Host "App: $installDir"
 Write-Host "Config: $configDir"
 Write-Host "Service: LanFileServer"
 Write-Host "Context menu: Share with LanFileServer"
-Write-Host "Firewall: TCP $port and UDP 50501 for local subnet"
+Write-Host "Firewall: HTTP=$($network.EnableHttp):$($network.HttpPort), HTTPS=$($network.EnableHttps):$($network.HttpsPort), UDP 50501 for local subnet"
 Write-Host "URL protocol: lanfileserver://"

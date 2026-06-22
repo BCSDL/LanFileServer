@@ -116,6 +116,7 @@ function Wait-ServiceDeleted {
 
 function Remove-FirewallRules {
     & netsh.exe advfirewall firewall delete rule name="LanFileServer HTTP" | Out-Null
+    & netsh.exe advfirewall firewall delete rule name="LanFileServer HTTPS" | Out-Null
     & netsh.exe advfirewall firewall delete rule name="LanFileServer Discovery UDP" | Out-Null
     & netsh.exe advfirewall firewall delete rule name="LanFileServer" | Out-Null
 }
