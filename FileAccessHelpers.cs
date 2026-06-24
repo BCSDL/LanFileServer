@@ -97,7 +97,8 @@ public static class FileAccessHelpers
             Type = isDir ? "folder" : "file",
             Size = size,
             ModifiedTime = new DateTimeOffset(modifiedUtc).ToUnixTimeMilliseconds(),
-            Etag = isDir ? $"dir-{modifiedUtc.Ticks}" : $"{size}-{modifiedUtc.Ticks}"
+            Etag = isDir ? $"dir-{modifiedUtc.Ticks}" : $"{size}-{modifiedUtc.Ticks}",
+            Permission = root.Permission
         };
     }
 

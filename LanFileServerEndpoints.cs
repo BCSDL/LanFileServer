@@ -113,7 +113,8 @@ public static class LanFileServerEndpoints
                 https = network.https,
                 preferredAppBaseUrl = network.preferredAppBaseUrl,
                 tempShareBaseUrl = network.tempShareBaseUrl,
-                serverFingerprint = SecurityHelpers.Sha256(config.ServerId)[..16]
+                serverFingerprint = SecurityHelpers.Sha256(config.ServerId)[..16],
+                certificateFingerprint = network.certificateFingerprint
             });
         });
     }
@@ -647,7 +648,7 @@ public static class LanFileServerEndpoints
 
             if (!CanWrite(auth, root))
             {
-                return Results.Unauthorized();
+                return WriteAccessDenied(auth);
             }
 
             if (!request.HasFormContentType)
@@ -708,7 +709,7 @@ public static class LanFileServerEndpoints
 
                 if (!CanWrite(auth, root))
                 {
-                    return Results.Unauthorized();
+                    return WriteAccessDenied(auth);
                 }
 
                 if (!EnsureRootAllowed(root, out string rootMessage))
@@ -770,7 +771,7 @@ public static class LanFileServerEndpoints
 
             if (!CanWrite(auth, root))
             {
-                return Results.Unauthorized();
+                return WriteAccessDenied(auth);
             }
 
             if (!EnsureRootAllowed(root, out string rootMessage))
@@ -1581,6 +1582,13 @@ public static class LanFileServerEndpoints
         return auth.IsAuthenticated && Permissions.CanWrite(auth.Permission) && Permissions.CanWrite(root.Permission);
     }
 
+    private static IResult WriteAccessDenied(AuthContext auth)
+    {
+        return auth.IsAuthenticated
+            ? Results.StatusCode(StatusCodes.Status403Forbidden)
+            : Results.Unauthorized();
+    }
+
     private static string LocalBaseUrl(int port)
     {
         return $"http://{NetworkHelpers.GetLocalIPv4()}:{port}";
@@ -1730,7 +1738,8 @@ public static class LanFileServerEndpoints
             Type = "folder",
             Size = 0,
             ModifiedTime = new DateTimeOffset(modifiedUtc).ToUnixTimeMilliseconds(),
-            Etag = $"root-{modifiedUtc.Ticks}"
+            Etag = $"root-{modifiedUtc.Ticks}",
+            Permission = root.Permission
         };
     }
 

@@ -98,7 +98,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\New-Packages.ps1
 - 配对前客户端没有 token，因此配对阶段使用 `GET /api/pair/events?requestId=...` 监听 `pair.status`，收到批准后再调用 `/api/pair/status` 取 token。
 - 当前事件类型包括 `device.updated`、`network-security.changed`、`roots.changed`、`files.changed`、`pair.requested`、`pair.status`、`clients.changed`、`temp-shares.changed`。
 - 移动端预览可使用 `GET /api/preview/text` 获取文本摘要、`GET /api/thumbnail` 获取图片缩略图、`GET /api/stream` 做音视频或 PDF 的 range 流式读取。
-- 移动端写操作使用 `POST /api/upload`、`POST /api/files/delete` 和 `POST /api/files/rename`；三者都要求客户端与共享根目录同时具有写权限，且禁止删除或重命名共享根目录本身。
+- `GET /api/files` 返回的每个项目都包含共享根目录的有效 `permission`，移动端应据此隐藏或禁用上传、删除和重命名入口。
+- 移动端写操作使用 `POST /api/upload`、`POST /api/files/delete` 和 `POST /api/files/rename`；三者都要求客户端与共享根目录同时具有写权限，且禁止删除或重命名共享根目录本身。无效或撤销的 token 返回 `401`，已认证但权限不足返回 `403`。
 - 新增 Windows 注册表或服务逻辑时，必须同步检查安装和卸载路径。
 - 改动安装脚本后先运行 `LanFileServer.Check.cmd`，避免再次出现脚本编码或语法错误。
 

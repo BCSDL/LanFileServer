@@ -133,6 +133,37 @@ public sealed class CoreBehaviorTests
         }
     }
 
+    [Fact]
+    public void FileAccessHelpers_ToFileItemIncludesSharedRootPermission()
+    {
+        string rootPath = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+
+        try
+        {
+            Directory.CreateDirectory(rootPath);
+            string filePath = Path.Combine(rootPath, "readonly.txt");
+            File.WriteAllText(filePath, "content");
+            var root = new SharedRoot
+            {
+                Id = "root-readonly",
+                Name = "只读目录",
+                PhysicalPath = rootPath,
+                Permission = Permissions.ReadOnly
+            };
+
+            FileItem item = FileAccessHelpers.ToFileItem(root, filePath);
+
+            Assert.Equal(Permissions.ReadOnly, item.Permission);
+        }
+        finally
+        {
+            if (Directory.Exists(rootPath))
+            {
+                Directory.Delete(rootPath, recursive: true);
+            }
+        }
+    }
+
     [Theory]
     [InlineData(" report.txt ", true, "report.txt")]
     [InlineData("", false, "")]

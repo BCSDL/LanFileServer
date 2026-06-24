@@ -385,6 +385,9 @@ public sealed class FileItem
 
     /// <summary>Lightweight change token derived from size and modification time.</summary>
     public string Etag { get; set; } = "";
+
+    /// <summary>Effective permission configured for the containing shared root.</summary>
+    public string Permission { get; set; } = Permissions.ReadOnly;
 }
 
 /// <summary>Request body for updating the advertised server/device name.</summary>
