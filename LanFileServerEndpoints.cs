@@ -56,7 +56,7 @@ public static class LanFileServerEndpoints
             await WriteSseStream(
                 response,
                 eventHub.Subscribe(),
-                _ => true,
+                serverEvent => AccessPolicy.CanReceiveServerEvent(auth, serverEvent),
                 new[] { initial },
                 request.HttpContext.RequestAborted);
         });
@@ -155,6 +155,8 @@ public static class LanFileServerEndpoints
                     x.ClientName,
                     x.Permission,
                     x.Enabled,
+                    x.RestrictToAssignedRoots,
+                    x.RootPermissions,
                     x.CreatedAt,
                     x.LastSeenAt
                 }),
@@ -221,21 +223,28 @@ public static class LanFileServerEndpoints
                 return Results.Unauthorized();
             }
 
-            var settings = store.UpdateNetworkSecurity(update);
-            eventHub.Publish("network-security.changed", new Dictionary<string, object?>
+            try
             {
-                ["enableHttp"] = settings.EnableHttp,
-                ["enableHttps"] = settings.EnableHttps,
-                ["httpsMode"] = settings.HttpsMode,
-                ["httpsPort"] = settings.HttpsPort,
-                ["restartRequired"] = true
-            });
-            return Results.Ok(new
+                var settings = store.UpdateNetworkSecurity(update);
+                eventHub.Publish("network-security.changed", new Dictionary<string, object?>
+                {
+                    ["enableHttp"] = settings.EnableHttp,
+                    ["enableHttps"] = settings.EnableHttps,
+                    ["httpsMode"] = settings.HttpsMode,
+                    ["httpsPort"] = settings.HttpsPort,
+                    ["restartRequired"] = true
+                });
+                return Results.Ok(new
+                {
+                    message = "网络安全配置已保存，端口或证书变化需要重启服务后生效。",
+                    restartRequired = true,
+                    settings = SafeNetworkSecurity(settings)
+                });
+            }
+            catch (Exception ex)
             {
-                message = "网络安全配置已保存，端口或证书变化需要重启服务后生效。",
-                restartRequired = true,
-                settings = SafeNetworkSecurity(settings)
-            });
+                return Results.BadRequest(ex.Message);
+            }
         });
 
         app.MapPost("/api/admin/roots", (HttpRequest request, AddRootRequest add) =>
@@ -248,8 +257,9 @@ public static class LanFileServerEndpoints
 
             try
             {
+                bool existed = store.FindRootByPath(add.Path) != null;
                 var root = store.AddRoot(add);
-                PublishRootChanged(eventHub, "added", root);
+                PublishRootChanged(eventHub, existed ? "updated" : "added", root);
                 return Results.Ok(root);
             }
             catch (Exception ex)
@@ -303,7 +313,19 @@ public static class LanFileServerEndpoints
         app.MapGet("/api/admin/clients", (HttpRequest request) =>
         {
             var auth = store.Authenticate(request);
-            return auth.IsAdmin ? Results.Ok(store.Clients()) : Results.Unauthorized();
+            return auth.IsAdmin
+                ? Results.Ok(store.Clients().Select(client => new
+                {
+                    client.ClientId,
+                    client.ClientName,
+                    client.Permission,
+                    client.Enabled,
+                    client.RestrictToAssignedRoots,
+                    client.RootPermissions,
+                    client.CreatedAt,
+                    client.LastSeenAt
+                }))
+                : Results.Unauthorized();
         });
 
         app.MapPost("/api/admin/clients/{clientId}", (HttpRequest request, string clientId, ClientPermissionRequest update) =>
@@ -436,7 +458,9 @@ public static class LanFileServerEndpoints
             if (string.IsNullOrWhiteSpace(rootId))
             {
                 var roots = store.Snapshot().SharedRoots
-                    .Select(ToSharedRootFileItem)
+                    .Select(root => new { Root = root, Permission = EffectiveRootPermission(auth, root) })
+                    .Where(entry => entry.Permission != null)
+                    .Select(entry => ToSharedRootFileItem(entry.Root, entry.Permission!))
                     .ToList();
 
                 store.AddLog(request, auth, "list-roots", "/", "ok");
@@ -452,6 +476,12 @@ public static class LanFileServerEndpoints
                 return Results.BadRequest("请先在管理页面添加共享路径");
             }
 
+            string? effectivePermission = EffectiveRootPermission(auth, root);
+            if (effectivePermission == null)
+            {
+                return WriteAccessDenied(auth);
+            }
+
             if (!EnsureRootAllowed(root, out string rootMessage))
             {
                 return Results.BadRequest(rootMessage);
@@ -464,7 +494,7 @@ public static class LanFileServerEndpoints
             }
 
             var items = Directory.GetFileSystemEntries(fullPath)
-                .Select(p => FileAccessHelpers.ToFileItem(root, p))
+                .Select(p => FileAccessHelpers.ToFileItem(root, p, effectivePermission))
                 .ToList();
 
             store.AddLog(request, auth, "list", $"{root.Id}:{path ?? "/"}", "ok");
@@ -486,6 +516,11 @@ public static class LanFileServerEndpoints
             if (root == null)
             {
                 return Results.BadRequest("共享路径不存在");
+            }
+
+            if (!CanRead(auth, root))
+            {
+                return WriteAccessDenied(auth);
             }
 
             if (!EnsureRootAllowed(root, out string rootMessage))
@@ -517,6 +552,11 @@ public static class LanFileServerEndpoints
                 return Results.BadRequest("共享路径不存在");
             }
 
+            if (!CanRead(auth, root))
+            {
+                return WriteAccessDenied(auth);
+            }
+
             if (!EnsureRootAllowed(root, out string rootMessage))
             {
                 return Results.BadRequest(rootMessage);
@@ -546,6 +586,11 @@ public static class LanFileServerEndpoints
                 return Results.BadRequest("共享路径不存在");
             }
 
+            if (!CanRead(auth, root))
+            {
+                return WriteAccessDenied(auth);
+            }
+
             if (!EnsureRootAllowed(root, out string rootMessage))
             {
                 return Results.BadRequest(rootMessage);
@@ -572,6 +617,11 @@ public static class LanFileServerEndpoints
             if (root == null)
             {
                 return Results.BadRequest("共享路径不存在");
+            }
+
+            if (!CanRead(auth, root))
+            {
+                return WriteAccessDenied(auth);
             }
 
             if (!EnsureRootAllowed(root, out string rootMessage))
@@ -608,6 +658,11 @@ public static class LanFileServerEndpoints
             if (root == null)
             {
                 return Results.BadRequest("共享路径不存在");
+            }
+
+            if (!CanRead(auth, root))
+            {
+                return WriteAccessDenied(auth);
             }
 
             if (!EnsureRootAllowed(root, out string rootMessage))
@@ -844,7 +899,7 @@ public static class LanFileServerEndpoints
             return Results.Ok(new
             {
                 message = "重命名成功",
-                item = FileAccessHelpers.ToFileItem(root, targetPath)
+                item = FileAccessHelpers.ToFileItem(root, targetPath, EffectiveRootPermission(auth, root))
             });
         });
 
@@ -874,6 +929,12 @@ public static class LanFileServerEndpoints
                     {
                         memoryStream.Dispose();
                         return Results.BadRequest("共享路径已不存在，请刷新后重试");
+                    }
+
+                    if (!CanRead(auth, root))
+                    {
+                        memoryStream.Dispose();
+                        return WriteAccessDenied(auth);
                     }
 
                     if (!EnsureRootAllowed(root, out string rootMessage))
@@ -1464,7 +1525,13 @@ public static class LanFileServerEndpoints
             ["clientId"] = client.ClientId,
             ["clientName"] = client.ClientName,
             ["permission"] = client.Permission,
-            ["enabled"] = client.Enabled
+            ["enabled"] = client.Enabled,
+            ["restrictToAssignedRoots"] = client.RestrictToAssignedRoots,
+            ["rootPermissions"] = client.RootPermissions.Select(permission => new
+            {
+                permission.RootId,
+                permission.Permission
+            }).ToList()
         });
     }
 
@@ -1577,9 +1644,19 @@ public static class LanFileServerEndpoints
         return auth.IsAuthenticated && Permissions.CanRead(auth.Permission);
     }
 
+    private static bool CanRead(AuthContext auth, SharedRoot root)
+    {
+        return AccessPolicy.CanRead(auth, root);
+    }
+
     private static bool CanWrite(AuthContext auth, SharedRoot root)
     {
-        return auth.IsAuthenticated && Permissions.CanWrite(auth.Permission) && Permissions.CanWrite(root.Permission);
+        return AccessPolicy.CanWrite(auth, root);
+    }
+
+    private static string? EffectiveRootPermission(AuthContext auth, SharedRoot root)
+    {
+        return AccessPolicy.EffectiveRootPermission(auth, root);
     }
 
     private static IResult WriteAccessDenied(AuthContext auth)
@@ -1724,7 +1801,7 @@ public static class LanFileServerEndpoints
             : Math.Max(share.MaxDownloads - share.DownloadCount, 0);
     }
 
-    private static FileItem ToSharedRootFileItem(SharedRoot root)
+    private static FileItem ToSharedRootFileItem(SharedRoot root, string effectivePermission)
     {
         DateTime modifiedUtc = Directory.Exists(root.PhysicalPath)
             ? Directory.GetLastWriteTimeUtc(root.PhysicalPath)
@@ -1739,7 +1816,7 @@ public static class LanFileServerEndpoints
             Size = 0,
             ModifiedTime = new DateTimeOffset(modifiedUtc).ToUnixTimeMilliseconds(),
             Etag = $"root-{modifiedUtc.Ticks}",
-            Permission = root.Permission
+            Permission = effectivePermission
         };
     }
 

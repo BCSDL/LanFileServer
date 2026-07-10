@@ -180,11 +180,27 @@ public sealed class AuthorizedClient
     /// <summary>Whether this client can currently authenticate.</summary>
     public bool Enabled { get; set; } = true;
 
+    /// <summary>为 true 时，客户端只能访问 RootPermissions 中明确列出的共享目录。</summary>
+    public bool RestrictToAssignedRoots { get; set; }
+
+    /// <summary>客户端对各共享目录的独立权限；客户端总权限和目录全局权限仍作为上限。</summary>
+    public List<ClientRootPermission> RootPermissions { get; set; } = new();
+
     /// <summary>UTC time when the client was paired.</summary>
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 
     /// <summary>UTC time when the client last authenticated successfully.</summary>
     public DateTime? LastSeenAt { get; set; }
+}
+
+/// <summary>一个客户端对一个共享目录的独立授权。</summary>
+public sealed class ClientRootPermission
+{
+    /// <summary>共享目录 ID。</summary>
+    public string RootId { get; set; } = "";
+
+    /// <summary>授予该目录的权限，只支持 readonly 或 readwrite。</summary>
+    public string Permission { get; set; } = Permissions.ReadOnly;
 }
 
 /// <summary>A short-lived pairing ticket shown as a QR/pairing code on the server side.</summary>
@@ -502,6 +518,12 @@ public sealed class ClientPermissionRequest
 
     /// <summary>Whether the client should be enabled or disabled.</summary>
     public bool? Enabled { get; set; }
+
+    /// <summary>是否只允许访问 RootPermissions 中明确列出的共享目录。</summary>
+    public bool? RestrictToAssignedRoots { get; set; }
+
+    /// <summary>替换客户端现有的逐目录授权列表。</summary>
+    public List<ClientRootPermission>? RootPermissions { get; set; }
 }
 
 /// <summary>Request body for creating a temporary share from selected shared-root items.</summary>

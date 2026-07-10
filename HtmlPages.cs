@@ -269,6 +269,13 @@ public static class HtmlPages
         .modal-body img { display: block; max-width: 100%; max-height: 72vh; margin: 0 auto; object-fit: contain; background: var(--qr-bg); }
         .modal-body iframe { width: 100%; height: 72vh; border: 0; background: var(--qr-bg); }
         .modal-body pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: Consolas, "Cascadia Mono", monospace; font-size: 13px; line-height: 1.55; }
+        .access-grid { grid-template-columns: minmax(430px, 0.9fr) minmax(620px, 1.1fr); }
+        .table-select { width: 100%; min-width: 0; }
+        .client-actions { display: flex; gap: 5px; flex-wrap: wrap; }
+        .client-root-editor { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+        .client-root-editor h2 { margin-bottom: 8px; }
+        .client-root-editor label { display: inline-flex; align-items: center; gap: 7px; }
+        .client-root-editor table input[type="checkbox"] { display: block; margin: 0 auto; }
         @media (max-width: 900px) { .grid, .two-col { grid-template-columns: 1fr; } header { align-items: stretch; } input, select, button { flex: 1 1 130px; min-width: 0; } }
     </style>
 </head>
@@ -297,7 +304,7 @@ public static class HtmlPages
         <div class="status" id="status"></div>
     </section>
 
-    <section class="grid">
+    <section class="grid access-grid">
         <div class="panel">
             <h2>共享路径</h2>
             <div class="row">
@@ -313,7 +320,7 @@ public static class HtmlPages
             <div id="root-drop" class="drop-zone">点击这里选择权限和文件夹，或拖入/粘贴包含绝对路径的文字。</div>
             <div class="table-wrap">
                 <table>
-                    <thead><tr><th style="width:22%">名称</th><th>路径</th><th style="width:90px">权限</th><th style="width:80px">操作</th></tr></thead>
+                    <thead><tr><th style="width:22%">名称</th><th>路径</th><th style="width:100px">权限</th><th style="width:130px">操作</th></tr></thead>
                     <tbody id="roots"></tbody>
                 </table>
             </div>
@@ -323,9 +330,25 @@ public static class HtmlPages
             <h2>客户端授权</h2>
             <div class="table-wrap">
                 <table>
-                    <thead><tr><th>客户端</th><th style="width:90px">权限</th><th style="width:80px">状态</th><th style="width:120px">操作</th></tr></thead>
+                    <thead><tr><th>客户端</th><th style="width:105px">总权限</th><th style="width:90px">目录</th><th style="width:70px">状态</th><th style="width:190px">操作</th></tr></thead>
                     <tbody id="clients"></tbody>
                 </table>
+            </div>
+            <div id="client-root-editor" class="client-root-editor" hidden>
+                <h2 id="client-root-title">目录授权</h2>
+                <div class="row">
+                    <label><input id="client-all-roots" type="checkbox">允许访问全部共享目录</label>
+                </div>
+                <div class="table-wrap">
+                    <table>
+                        <thead><tr><th style="width:46px">允许</th><th>共享目录</th><th style="width:100px">目录上限</th><th style="width:120px">客户端权限</th></tr></thead>
+                        <tbody id="client-root-access"></tbody>
+                    </table>
+                </div>
+                <div class="row" style="margin-top:8px;margin-bottom:0">
+                    <button id="save-client-roots" class="primary">保存目录授权</button>
+                    <button id="cancel-client-roots">取消</button>
+                </div>
             </div>
         </div>
     </section>
@@ -484,6 +507,7 @@ const state = {
     shareTotalPages: 1,
     logPage: 1,
     logTotalPages: 1,
+    editingClientId: '',
     pendingRootPickerSignature: '',
     previewObjectUrl: ''
 };
@@ -690,8 +714,11 @@ function renderRoots(selectedRootId = '') {
     $('root-select').innerHTML = '';
     for (const root of state.config.sharedRoots) {
         const tr = document.createElement('tr');
-        tr.innerHTML = `<td>${escapeHtml(root.name)}</td><td>${escapeHtml(root.physicalPath)}</td><td>${escapeHtml(root.permission)}</td><td><button class="danger" data-id="${escapeHtml(root.id)}">删除</button></td>`;
-        tr.querySelector('button').onclick = () => deleteRoot(root.id);
+        tr.innerHTML = `<td>${escapeHtml(root.name)}</td><td>${escapeHtml(root.physicalPath)}</td><td><select class="table-select" data-root-permission><option value="readonly">只读</option><option value="readwrite">读写</option></select></td><td><div class="client-actions"><button data-save-root>保存</button><button class="danger" data-delete-root>删除</button></div></td>`;
+        const permissionSelect = tr.querySelector('[data-root-permission]');
+        permissionSelect.value = normalizeRootPermission(root.permission);
+        tr.querySelector('[data-save-root]').onclick = () => saveRootPermission(root.id, permissionSelect.value);
+        tr.querySelector('[data-delete-root]').onclick = () => deleteRoot(root.id);
         $('roots').appendChild(tr);
         const opt = document.createElement('option');
         opt.value = root.id;
@@ -718,12 +745,73 @@ function renderClients() {
     $('clients').innerHTML = '';
     for (const c of state.config.clients) {
         const tr = document.createElement('tr');
-        tr.innerHTML = `<td>${escapeHtml(c.clientName)}<br><span class="muted">${escapeHtml(c.clientId)}</span></td><td>${escapeHtml(c.permission)}</td><td>${c.enabled ? '启用' : '禁用'}</td><td><button data-id="${escapeHtml(c.clientId)}">${c.enabled ? '禁用' : '启用'}</button> <button class="danger" data-del="${escapeHtml(c.clientId)}">撤销</button></td>`;
-        tr.querySelector('[data-id]').onclick = () => updateClient(c.clientId, { enabled: !c.enabled });
+        const assignedCount = (c.rootPermissions || []).length;
+        const scopeText = c.restrictToAssignedRoots ? `${assignedCount} 个` : '全部';
+        tr.innerHTML = `<td>${escapeHtml(c.clientName)}<br><span class="muted">${escapeHtml(c.clientId)}</span></td><td><select class="table-select" data-client-permission><option value="readonly">只读</option><option value="readwrite">读写</option></select></td><td>${scopeText}</td><td>${c.enabled ? '启用' : '禁用'}</td><td><div class="client-actions"><button data-roots>目录权限</button><button data-id="${escapeHtml(c.clientId)}">${c.enabled ? '禁用' : '启用'}</button><button class="danger" data-del="${escapeHtml(c.clientId)}">撤销</button></div></td>`;
+        const permissionSelect = tr.querySelector('[data-client-permission]');
+        permissionSelect.value = c.permission === 'readwrite' || c.permission === 'admin' ? 'readwrite' : 'readonly';
+        permissionSelect.onchange = () => updateClient(c.clientId, { permission: permissionSelect.value }).catch(e => status(e.message, false));
+        tr.querySelector('[data-roots]').onclick = () => editClientRootAccess(c.clientId);
+        tr.querySelector('[data-id]').onclick = () => updateClient(c.clientId, { enabled: !c.enabled }).catch(e => status(e.message, false));
         tr.querySelector('[data-del]').onclick = () => revokeClient(c.clientId);
         $('clients').appendChild(tr);
     }
-    if (state.config.clients.length === 0) $('clients').innerHTML = '<tr><td colspan="4" class="muted">暂无已授权客户端。</td></tr>';
+    if (state.config.clients.length === 0) $('clients').innerHTML = '<tr><td colspan="5" class="muted">暂无已授权客户端。</td></tr>';
+
+    const editingClient = state.config.clients.find(client => client.clientId === state.editingClientId);
+    if (editingClient) {
+        renderClientRootEditor(editingClient);
+    } else {
+        closeClientRootEditor();
+    }
+}
+
+function editClientRootAccess(clientId) {
+    state.editingClientId = clientId;
+    const client = state.config.clients.find(item => item.clientId === clientId);
+    if (client) renderClientRootEditor(client);
+}
+
+function renderClientRootEditor(client) {
+    $('client-root-editor').hidden = false;
+    $('client-root-title').textContent = `目录授权：${client.clientName}`;
+    $('client-all-roots').checked = !client.restrictToAssignedRoots;
+    $('client-root-access').innerHTML = '';
+    const grants = new Map((client.rootPermissions || []).map(permission => [permission.rootId, permission.permission]));
+
+    for (const root of state.config.sharedRoots) {
+        const grant = grants.get(root.id);
+        const tr = document.createElement('tr');
+        tr.dataset.rootId = root.id;
+        tr.innerHTML = `<td><input data-root-enabled type="checkbox"></td><td>${escapeHtml(root.name)}<br><span class="muted">${escapeHtml(root.physicalPath)}</span></td><td>${root.permission === 'readwrite' ? '读写' : '只读'}</td><td><select class="table-select" data-root-grant><option value="readonly">只读</option><option value="readwrite">读写</option></select></td>`;
+        const enabled = tr.querySelector('[data-root-enabled]');
+        const permission = tr.querySelector('[data-root-grant]');
+        enabled.checked = !client.restrictToAssignedRoots || Boolean(grant);
+        permission.value = grant === 'readwrite' || (!grant && root.permission === 'readwrite') ? 'readwrite' : 'readonly';
+        enabled.onchange = syncClientRootEditor;
+        $('client-root-access').appendChild(tr);
+    }
+
+    if (state.config.sharedRoots.length === 0) {
+        $('client-root-access').innerHTML = '<tr><td colspan="4" class="muted">暂无共享目录。</td></tr>';
+    }
+    syncClientRootEditor();
+}
+
+function syncClientRootEditor() {
+    const allowAll = $('client-all-roots').checked;
+    for (const tr of document.querySelectorAll('#client-root-access tr[data-root-id]')) {
+        const enabled = tr.querySelector('[data-root-enabled]');
+        const permission = tr.querySelector('[data-root-grant]');
+        enabled.disabled = allowAll;
+        permission.disabled = allowAll || !enabled.checked;
+    }
+}
+
+function closeClientRootEditor() {
+    state.editingClientId = '';
+    $('client-root-editor').hidden = true;
+    $('client-root-access').innerHTML = '';
 }
 
 async function loadTempShares() {
@@ -867,7 +955,12 @@ async function loadPairRequests() {
 }
 
 function rootSignature() {
-    return (state.config?.sharedRoots || []).map(root => root.id).join('|');
+    return JSON.stringify((state.config?.sharedRoots || []).map(root => ({
+        id: root.id,
+        name: root.name,
+        path: root.physicalPath,
+        permission: root.permission
+    })));
 }
 
 function delay(ms) {
@@ -876,9 +969,6 @@ function delay(ms) {
 
 async function completeSharedRootRefresh(previousSignature) {
     if (!state.pendingRootPickerSignature) return;
-    const previousIds = new Set(previousSignature.split('|').filter(Boolean));
-    const addedRoot = (state.config?.sharedRoots || []).find(root => !previousIds.has(root.id));
-    if (addedRoot) saveRootPermissionDefault(addedRoot.permission);
     state.pendingRootPickerSignature = '';
     await refreshFileManager('/');
     status('共享路径已刷新。');
@@ -908,9 +998,41 @@ async function deleteRoot(id) {
     await refreshFileManager('/');
 }
 
+async function saveRootPermission(id, permission) {
+    const updated = await api(`/api/admin/roots/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        headers: headers(true),
+        body: JSON.stringify({ permission })
+    });
+    saveRootPermissionDefault(updated.permission);
+    await loadConfig({ selectedRootId: id });
+    await refreshFileManager(state.path);
+    status('共享路径权限已更新。');
+}
+
 async function updateClient(id, body) {
     await api(`/api/admin/clients/${encodeURIComponent(id)}`, { method: 'POST', headers: headers(true), body: JSON.stringify(body) });
     await loadConfig();
+}
+
+async function saveClientRootAccess() {
+    const clientId = state.editingClientId;
+    if (!clientId) return;
+    const restrictToAssignedRoots = !$('client-all-roots').checked;
+    const rootPermissions = [];
+    if (restrictToAssignedRoots) {
+        for (const tr of document.querySelectorAll('#client-root-access tr[data-root-id]')) {
+            if (!tr.querySelector('[data-root-enabled]').checked) continue;
+            rootPermissions.push({
+                rootId: tr.dataset.rootId,
+                permission: tr.querySelector('[data-root-grant]').value
+            });
+        }
+    }
+
+    await updateClient(clientId, { restrictToAssignedRoots, rootPermissions });
+    closeClientRootEditor();
+    status('客户端目录授权已保存。');
 }
 
 async function revokeClient(id) {
@@ -1046,6 +1168,9 @@ $('file-input').onchange = e => uploadFiles(e.target.files).finally(() => { e.ta
 $('folder-input').onchange = e => uploadFiles(e.target.files).finally(() => { e.target.value = ''; });
 $('pick-root-folder').onclick = openRootFolderPicker;
 $('root-drop').onclick = openRootFolderPicker;
+$('client-all-roots').onchange = syncClientRootEditor;
+$('save-client-roots').onclick = () => saveClientRootAccess().catch(e => status(e.message, false));
+$('cancel-client-roots').onclick = closeClientRootEditor;
 for (const th of document.querySelectorAll('th.sortable')) {
     th.onclick = () => {
         const nextSort = th.dataset.sort;

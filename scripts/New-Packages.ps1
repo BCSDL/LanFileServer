@@ -108,6 +108,7 @@ try {
         ".gitignore",
         "appsettings.Development.json",
         "appsettings.json",
+        "AccessPolicy.cs",
         "AppPaths.cs",
         "CertificateHelpers.cs",
         "DesktopLauncher.cs",

@@ -83,7 +83,7 @@ public static class FileAccessHelpers
     }
 
     /// <summary>Projects a physical file or folder into API metadata.</summary>
-    public static FileItem ToFileItem(SharedRoot root, string fullPath)
+    public static FileItem ToFileItem(SharedRoot root, string fullPath, string? effectivePermission = null)
     {
         bool isDir = Directory.Exists(fullPath);
         DateTime modifiedUtc = isDir ? Directory.GetLastWriteTimeUtc(fullPath) : File.GetLastWriteTimeUtc(fullPath);
@@ -98,7 +98,9 @@ public static class FileAccessHelpers
             Size = size,
             ModifiedTime = new DateTimeOffset(modifiedUtc).ToUnixTimeMilliseconds(),
             Etag = isDir ? $"dir-{modifiedUtc.Ticks}" : $"{size}-{modifiedUtc.Ticks}",
-            Permission = root.Permission
+            Permission = string.IsNullOrWhiteSpace(effectivePermission)
+                ? root.Permission
+                : Permissions.Normalize(effectivePermission)
         };
     }
 

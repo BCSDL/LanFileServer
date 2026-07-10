@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Text.Json;
 
 namespace LanFileServer.Tests;
 
@@ -25,6 +26,71 @@ public sealed class CoreBehaviorTests
     {
         Assert.Equal(canRead, Permissions.CanRead(permission));
         Assert.Equal(canWrite, Permissions.CanWrite(permission));
+    }
+
+    [Fact]
+    public void AccessPolicy_CombinesAdminClientRootAndAssignmentPermissions()
+    {
+        var writableRoot = new SharedRoot { Id = "root-write", Permission = Permissions.ReadWrite };
+        var readonlyRoot = new SharedRoot { Id = "root-read", Permission = Permissions.ReadOnly };
+        var client = new AuthorizedClient
+        {
+            ClientId = "client-a",
+            Permission = Permissions.ReadWrite,
+            RestrictToAssignedRoots = true,
+            RootPermissions =
+            [
+                new ClientRootPermission { RootId = writableRoot.Id, Permission = Permissions.ReadWrite },
+                new ClientRootPermission { RootId = readonlyRoot.Id, Permission = Permissions.ReadWrite }
+            ]
+        };
+        var auth = new AuthContext
+        {
+            IsAuthenticated = true,
+            ActorId = client.ClientId,
+            Permission = client.Permission,
+            Client = client
+        };
+        var unassignedRoot = new SharedRoot { Id = "root-other", Permission = Permissions.ReadWrite };
+
+        Assert.Equal(Permissions.ReadWrite, AccessPolicy.EffectiveRootPermission(auth, writableRoot));
+        Assert.True(AccessPolicy.CanWrite(auth, writableRoot));
+        Assert.Equal(Permissions.ReadOnly, AccessPolicy.EffectiveRootPermission(auth, readonlyRoot));
+        Assert.False(AccessPolicy.CanWrite(auth, readonlyRoot));
+        Assert.Null(AccessPolicy.EffectiveRootPermission(auth, unassignedRoot));
+
+        var admin = new AuthContext { IsAuthenticated = true, IsAdmin = true, Permission = Permissions.Admin };
+        Assert.True(AccessPolicy.CanWrite(admin, readonlyRoot));
+        Assert.Equal(Permissions.Admin, AccessPolicy.EffectiveRootPermission(admin, readonlyRoot));
+    }
+
+    [Fact]
+    public void AccessPolicy_FiltersRestrictedClientEvents()
+    {
+        var client = new AuthorizedClient
+        {
+            ClientId = "client-a",
+            RestrictToAssignedRoots = true,
+            RootPermissions = [new ClientRootPermission { RootId = "root-a", Permission = Permissions.ReadOnly }]
+        };
+        var auth = new AuthContext
+        {
+            IsAuthenticated = true,
+            ActorId = client.ClientId,
+            Permission = Permissions.ReadOnly,
+            Client = client
+        };
+
+        Assert.True(AccessPolicy.CanReceiveServerEvent(auth, Event("files.changed", "rootId", "root-a")));
+        Assert.False(AccessPolicy.CanReceiveServerEvent(auth, Event("files.changed", "rootId", "root-b")));
+        Assert.True(AccessPolicy.CanReceiveServerEvent(auth, Event("clients.changed", "clientId", "client-a")));
+        Assert.False(AccessPolicy.CanReceiveServerEvent(auth, Event("clients.changed", "clientId", "client-b")));
+        Assert.False(AccessPolicy.CanReceiveServerEvent(auth, Event("temp-shares.changed", "shareId", "share-a")));
+        Assert.True(AccessPolicy.CanReceiveServerEvent(auth, new ServerEvent
+        {
+            Type = "roots.changed",
+            Data = new Dictionary<string, object?> { ["rootId"] = "root-b", ["action"] = "removed" }
+        }));
     }
 
     [Fact]
@@ -64,6 +130,17 @@ public sealed class CoreBehaviorTests
         Assert.Contains("class=\"item-check\"", html, StringComparison.Ordinal);
         Assert.Contains("全部打包 ZIP", html, StringComparison.Ordinal);
         Assert.Contains("first%20file.txt", html, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void HtmlPages_AdminContainsRootAndPerClientPermissionEditors()
+    {
+        string html = HtmlPages.Admin();
+
+        Assert.Contains("data-save-root", html, StringComparison.Ordinal);
+        Assert.Contains("id=\"client-root-editor\"", html, StringComparison.Ordinal);
+        Assert.Contains("id=\"client-all-roots\"", html, StringComparison.Ordinal);
+        Assert.Contains("id=\"save-client-roots\"", html, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -392,6 +469,131 @@ public sealed class CoreBehaviorTests
     }
 
     [Fact]
+    public void ServerStore_AddingSameRootUpdatesExistingPermission()
+    {
+        string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+        string configDirectory = Path.Combine(tempDirectory, "config");
+        string dataDirectory = Path.Combine(tempDirectory, "data");
+        string? previousOverride = Environment.GetEnvironmentVariable("LANFILESERVER_CONFIG_DIR");
+
+        try
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", configDirectory);
+            var store = new ServerStore(AppContext.BaseDirectory);
+            SharedRoot first = store.AddRoot(new AddRootRequest
+            {
+                Name = "初始名称",
+                Path = dataDirectory,
+                Permission = Permissions.ReadOnly
+            });
+            SharedRoot updated = store.AddRoot(new AddRootRequest
+            {
+                Name = "更新名称",
+                Path = dataDirectory + Path.DirectorySeparatorChar,
+                Permission = Permissions.ReadWrite
+            });
+
+            Assert.Equal(first.Id, updated.Id);
+            Assert.Equal("更新名称", updated.Name);
+            Assert.Equal(Permissions.ReadWrite, updated.Permission);
+            Assert.Single(store.Snapshot().SharedRoots);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", previousOverride);
+
+            if (Directory.Exists(tempDirectory))
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void ServerStore_LoadMergesDuplicateRootsAndRemapsReferences()
+    {
+        string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+        string configDirectory = Path.Combine(tempDirectory, "config");
+        string dataDirectory = Path.Combine(tempDirectory, "data");
+        string? previousOverride = Environment.GetEnvironmentVariable("LANFILESERVER_CONFIG_DIR");
+
+        try
+        {
+            Directory.CreateDirectory(configDirectory);
+            Directory.CreateDirectory(dataDirectory);
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", configDirectory);
+            var config = new ServerConfig
+            {
+                ServerId = "server-test",
+                ServerName = "Test",
+                AdminToken = "admin-token",
+                SharedRoots =
+                [
+                    new SharedRoot { Id = "root-old", Name = "旧名称", PhysicalPath = dataDirectory, Permission = Permissions.ReadOnly },
+                    new SharedRoot { Id = "root-new", Name = "新名称", PhysicalPath = dataDirectory + Path.DirectorySeparatorChar, Permission = Permissions.ReadWrite }
+                ],
+                Clients =
+                [
+                    new AuthorizedClient
+                    {
+                        ClientId = "client-a",
+                        RestrictToAssignedRoots = true,
+                        RootPermissions = [new ClientRootPermission { RootId = "root-new", Permission = Permissions.ReadWrite }]
+                    }
+                ],
+                TempShares =
+                [
+                    new TempShare
+                    {
+                        Id = "share-a",
+                        Key = "key-a",
+                        Items = [new FileSelection { RootId = "root-new", Path = "/result.txt" }]
+                    }
+                ]
+            };
+            string configPath = Path.Combine(configDirectory, "lanfileserver.config.json");
+            File.WriteAllText(configPath, JsonSerializer.Serialize(config));
+
+            var store = new ServerStore(AppContext.BaseDirectory);
+            ServerConfig migrated = store.Snapshot();
+
+            SharedRoot root = Assert.Single(migrated.SharedRoots);
+            Assert.Equal("root-old", root.Id);
+            Assert.Equal("新名称", root.Name);
+            Assert.Equal(Permissions.ReadWrite, root.Permission);
+            Assert.Equal("root-old", Assert.Single(Assert.Single(migrated.Clients).RootPermissions).RootId);
+            Assert.Equal("root-old", Assert.Single(Assert.Single(migrated.TempShares).Items).RootId);
+
+            AuthorizedClient updatedClient = Assert.IsType<AuthorizedClient>(store.UpdateClient("client-a", new ClientPermissionRequest
+            {
+                RestrictToAssignedRoots = true,
+                RootPermissions =
+                [
+                    new ClientRootPermission { RootId = "root-old", Permission = Permissions.ReadWrite },
+                    new ClientRootPermission { RootId = "root-old", Permission = Permissions.ReadOnly },
+                    new ClientRootPermission { RootId = "missing-root", Permission = Permissions.ReadWrite }
+                ]
+            }));
+            ClientRootPermission updatedGrant = Assert.Single(updatedClient.RootPermissions);
+            Assert.Equal("root-old", updatedGrant.RootId);
+            Assert.Equal(Permissions.ReadOnly, updatedGrant.Permission);
+
+            var reloaded = new ServerStore(AppContext.BaseDirectory).Snapshot();
+            Assert.Single(reloaded.SharedRoots);
+            Assert.Equal("root-old", Assert.Single(reloaded.SharedRoots).Id);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", previousOverride);
+
+            if (Directory.Exists(tempDirectory))
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
     public void ServerStore_CreateDirectTempShareNormalizesWindowsDriveShorthand()
     {
         if (!OperatingSystem.IsWindows())
@@ -672,6 +874,66 @@ public sealed class CoreBehaviorTests
     }
 
     [Fact]
+    public void ServerStore_PreservesDisabledHttpAcrossReload()
+    {
+        string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+        string? previousOverride = Environment.GetEnvironmentVariable("LANFILESERVER_CONFIG_DIR");
+
+        try
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", tempDirectory);
+            var store = new ServerStore(AppContext.BaseDirectory);
+            store.UpdateNetworkSecurity(new NetworkSecurityUpdateRequest { EnableHttp = false });
+
+            var reloaded = new ServerStore(AppContext.BaseDirectory);
+
+            Assert.False(reloaded.Snapshot().NetworkSecurity.EnableHttp);
+            Assert.False(reloaded.IsHttpEnabled);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", previousOverride);
+
+            if (Directory.Exists(tempDirectory))
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void ServerStore_RejectsDisablingBothHttpAndHttps()
+    {
+        string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+        string? previousOverride = Environment.GetEnvironmentVariable("LANFILESERVER_CONFIG_DIR");
+
+        try
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", tempDirectory);
+            var store = new ServerStore(AppContext.BaseDirectory);
+
+            InvalidOperationException error = Assert.Throws<InvalidOperationException>(() =>
+                store.UpdateNetworkSecurity(new NetworkSecurityUpdateRequest
+                {
+                    EnableHttp = false,
+                    EnableHttps = false,
+                    HttpsMode = HttpsModes.Disabled
+                }));
+
+            Assert.Contains("至少需要启用一个", error.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", previousOverride);
+
+            if (Directory.Exists(tempDirectory))
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
     public async Task ServerEventHub_DeliversPublishedEventsToSubscribers()
     {
         var hub = new ServerEventHub();
@@ -746,5 +1008,14 @@ public sealed class CoreBehaviorTests
                 Directory.Delete(tempDirectory, recursive: true);
             }
         }
+    }
+
+    private static ServerEvent Event(string type, string key, object? value)
+    {
+        return new ServerEvent
+        {
+            Type = type,
+            Data = new Dictionary<string, object?> { [key] = value }
+        };
     }
 }

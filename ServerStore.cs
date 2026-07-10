@@ -134,8 +134,12 @@ public sealed class ServerStore
                 return new AuthContext();
             }
 
-            client.LastSeenAt = DateTime.UtcNow;
-            SaveLocked();
+            DateTime now = DateTime.UtcNow;
+            if (!client.LastSeenAt.HasValue || now - client.LastSeenAt.Value >= TimeSpan.FromMinutes(1))
+            {
+                client.LastSeenAt = now;
+                SaveLocked();
+            }
 
             return new AuthContext
             {
@@ -189,14 +193,28 @@ public sealed class ServerStore
         lock (_sync)
         {
             var settings = _config.NetworkSecurity;
-            if (request.EnableHttp.HasValue)
+            bool nextEnableHttp = request.EnableHttp ?? settings.EnableHttp;
+            string nextHttpsMode = string.IsNullOrWhiteSpace(request.HttpsMode)
+                ? settings.HttpsMode
+                : HttpsModes.Normalize(request.HttpsMode);
+            bool nextEnableHttps = request.EnableHttps ?? settings.EnableHttps;
+            if (string.Equals(nextHttpsMode, HttpsModes.Disabled, StringComparison.OrdinalIgnoreCase))
             {
-                settings.EnableHttp = request.EnableHttp.Value;
+                nextEnableHttps = false;
+            }
+            if (!nextEnableHttp && !nextEnableHttps)
+            {
+                throw new InvalidOperationException("HTTP 和 HTTPS 至少需要启用一个");
             }
 
-            if (request.EnableHttps.HasValue)
+            if (request.EnableHttp.HasValue)
             {
-                settings.EnableHttps = request.EnableHttps.Value;
+                settings.EnableHttp = nextEnableHttp;
+            }
+
+            if (request.EnableHttps.HasValue || string.Equals(nextHttpsMode, HttpsModes.Disabled, StringComparison.OrdinalIgnoreCase))
+            {
+                settings.EnableHttps = nextEnableHttps;
             }
 
             if (request.HttpsPort.HasValue)
@@ -206,7 +224,7 @@ public sealed class ServerStore
 
             if (!string.IsNullOrWhiteSpace(request.HttpsMode))
             {
-                settings.HttpsMode = HttpsModes.Normalize(request.HttpsMode);
+                settings.HttpsMode = nextHttpsMode;
             }
 
             if (request.PfxPath != null)
@@ -257,26 +275,56 @@ public sealed class ServerStore
             throw new InvalidOperationException("共享路径不能为空");
         }
 
-        string fullPath = SharedRootSafety.NormalizeConfiguredPhysicalPath(physicalPath);
+        string fullPath = NormalizeRootPath(physicalPath);
         SharedRootSafety.EnsureSharedRootAllowed(fullPath);
         Directory.CreateDirectory(fullPath);
 
-        var root = new SharedRoot
+        lock (_sync)
         {
-            Id = SecurityHelpers.NewId("root", 5),
-            Name = string.IsNullOrWhiteSpace(request.Name) ? Path.GetFileName(fullPath.TrimEnd(Path.DirectorySeparatorChar)) : request.Name.Trim(),
-            PhysicalPath = fullPath,
-            Permission = Permissions.Normalize(request.Permission),
-            CreatedAt = DateTime.UtcNow
-        };
+            var existing = _config.SharedRoots.FirstOrDefault(root => SamePhysicalPath(root.PhysicalPath, fullPath));
+            if (existing != null)
+            {
+                if (!string.IsNullOrWhiteSpace(request.Name))
+                {
+                    existing.Name = request.Name.Trim();
+                }
+
+                existing.PhysicalPath = fullPath;
+                if (!string.IsNullOrWhiteSpace(request.Permission))
+                {
+                    existing.Permission = Permissions.Normalize(request.Permission);
+                }
+                SaveLocked();
+                return existing;
+            }
+
+            var root = new SharedRoot
+            {
+                Id = SecurityHelpers.NewId("root", 5),
+                Name = string.IsNullOrWhiteSpace(request.Name) ? Path.GetFileName(fullPath.TrimEnd(Path.DirectorySeparatorChar)) : request.Name.Trim(),
+                PhysicalPath = fullPath,
+                Permission = Permissions.Normalize(request.Permission),
+                CreatedAt = DateTime.UtcNow
+            };
+
+            _config.SharedRoots.Add(root);
+            SaveLocked();
+            return root;
+        }
+    }
+
+    /// <summary>按规范化后的物理路径查找共享目录。</summary>
+    public SharedRoot? FindRootByPath(string? physicalPath)
+    {
+        if (string.IsNullOrWhiteSpace(physicalPath))
+        {
+            return null;
+        }
 
         lock (_sync)
         {
-            _config.SharedRoots.Add(root);
-            SaveLocked();
+            return _config.SharedRoots.FirstOrDefault(root => SamePhysicalPath(root.PhysicalPath, physicalPath));
         }
-
-        return root;
     }
 
     /// <summary>Updates a shared root's name, physical path, or permission.</summary>
@@ -298,8 +346,15 @@ public sealed class ServerStore
 
             if (!string.IsNullOrWhiteSpace(request.Path))
             {
-                string fullPath = SharedRootSafety.NormalizeConfiguredPhysicalPath(request.Path);
+                string fullPath = NormalizeRootPath(request.Path);
                 SharedRootSafety.EnsureSharedRootAllowed(fullPath);
+                if (_config.SharedRoots.Any(other =>
+                    !string.Equals(other.Id, root.Id, StringComparison.OrdinalIgnoreCase) &&
+                    SamePhysicalPath(other.PhysicalPath, fullPath)))
+                {
+                    throw new InvalidOperationException("该文件夹已经作为共享路径存在");
+                }
+
                 Directory.CreateDirectory(fullPath);
                 root.PhysicalPath = fullPath;
             }
@@ -323,6 +378,12 @@ public sealed class ServerStore
                 string.Equals(x.Id, rootId, StringComparison.OrdinalIgnoreCase));
             if (removed > 0)
             {
+                foreach (var client in _config.Clients)
+                {
+                    client.RootPermissions.RemoveAll(permission =>
+                        string.Equals(permission.RootId, rootId, StringComparison.OrdinalIgnoreCase));
+                }
+
                 SaveLocked();
             }
 
@@ -534,6 +595,28 @@ public sealed class ServerStore
             if (request.Enabled.HasValue)
             {
                 client.Enabled = request.Enabled.Value;
+            }
+
+            if (request.RestrictToAssignedRoots.HasValue)
+            {
+                client.RestrictToAssignedRoots = request.RestrictToAssignedRoots.Value;
+            }
+
+            if (request.RootPermissions != null)
+            {
+                var rootIds = _config.SharedRoots
+                    .Select(root => root.Id)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                client.RootPermissions = request.RootPermissions
+                    .Where(permission => !string.IsNullOrWhiteSpace(permission.RootId) && rootIds.Contains(permission.RootId.Trim()))
+                    .Select(permission => new ClientRootPermission
+                    {
+                        RootId = permission.RootId.Trim(),
+                        Permission = Permissions.Normalize(permission.Permission)
+                    })
+                    .GroupBy(permission => permission.RootId, StringComparer.OrdinalIgnoreCase)
+                    .Select(group => group.Last())
+                    .ToList();
             }
 
             SaveLocked();
@@ -833,6 +916,7 @@ public sealed class ServerStore
             if (config != null)
             {
                 EnsureConfig(config);
+                WriteConfigFile(config);
                 return config;
             }
         }
@@ -847,7 +931,7 @@ public sealed class ServerStore
         };
 
         EnsureConfig(created);
-        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(created, _jsonOptions));
+        WriteConfigFile(created);
         return created;
     }
 
@@ -874,7 +958,6 @@ public sealed class ServerStore
         }
 
         config.NetworkSecurity ??= new NetworkSecurityConfig();
-        config.NetworkSecurity.EnableHttp = true;
         config.NetworkSecurity.HttpsPort = NormalizePort(config.NetworkSecurity.HttpsPort, AppPaths.DefaultHttpsPort);
         config.NetworkSecurity.HttpsMode = HttpsModes.Normalize(config.NetworkSecurity.HttpsMode);
         if (string.Equals(config.NetworkSecurity.HttpsMode, HttpsModes.Disabled, StringComparison.OrdinalIgnoreCase))
@@ -894,9 +977,105 @@ public sealed class ServerStore
         foreach (var share in config.TempShares)
         {
             share.Items ??= new List<FileSelection>();
+        }
+        foreach (var client in config.Clients)
+        {
+            client.RootPermissions ??= new List<ClientRootPermission>();
+        }
+
+        NormalizeSharedRoots(config);
+
+        var rootIds = config.SharedRoots
+            .Select(root => root.Id)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var client in config.Clients)
+        {
+            client.Permission = Permissions.Normalize(client.Permission);
+            client.RootPermissions ??= new List<ClientRootPermission>();
+            client.RootPermissions = client.RootPermissions
+                .Where(permission => !string.IsNullOrWhiteSpace(permission.RootId) && rootIds.Contains(permission.RootId.Trim()))
+                .Select(permission => new ClientRootPermission
+                {
+                    RootId = permission.RootId.Trim(),
+                    Permission = Permissions.Normalize(permission.Permission)
+                })
+                .GroupBy(permission => permission.RootId, StringComparer.OrdinalIgnoreCase)
+                .Select(group => group.Last())
+                .ToList();
+        }
+
+        foreach (var share in config.TempShares)
+        {
             if (share.MaxDownloads <= 0)
             {
                 share.MaxDownloads = NormalizeMaxDownloads(null, share.Items.Count);
+            }
+        }
+    }
+
+    private static void NormalizeSharedRoots(ServerConfig config)
+    {
+        var uniqueRoots = new List<SharedRoot>();
+        var remappedRootIds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var root in config.SharedRoots)
+        {
+            root.Id = string.IsNullOrWhiteSpace(root.Id) ? SecurityHelpers.NewId("root", 5) : root.Id.Trim();
+            root.Permission = Permissions.Normalize(root.Permission);
+            if (!string.IsNullOrWhiteSpace(root.PhysicalPath))
+            {
+                try
+                {
+                    root.PhysicalPath = NormalizeRootPath(root.PhysicalPath);
+                }
+                catch
+                {
+                    root.PhysicalPath = root.PhysicalPath.Trim();
+                }
+            }
+
+            var existing = uniqueRoots.FirstOrDefault(candidate => SamePhysicalPath(candidate.PhysicalPath, root.PhysicalPath));
+            if (existing == null || string.IsNullOrWhiteSpace(root.PhysicalPath))
+            {
+                uniqueRoots.Add(root);
+                continue;
+            }
+
+            remappedRootIds[root.Id] = existing.Id;
+            if (!string.IsNullOrWhiteSpace(root.Name))
+            {
+                existing.Name = root.Name.Trim();
+            }
+            existing.PhysicalPath = root.PhysicalPath;
+            existing.Permission = root.Permission;
+        }
+
+        config.SharedRoots = uniqueRoots;
+        if (remappedRootIds.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var share in config.TempShares)
+        {
+            foreach (var item in share.Items)
+            {
+                if (remappedRootIds.TryGetValue(item.RootId, out string? canonicalRootId))
+                {
+                    item.RootId = canonicalRootId;
+                }
+            }
+        }
+
+        foreach (var client in config.Clients)
+        {
+            client.RootPermissions ??= new List<ClientRootPermission>();
+            foreach (var permission in client.RootPermissions)
+            {
+                if (remappedRootIds.TryGetValue(permission.RootId, out string? canonicalRootId))
+                {
+                    permission.RootId = canonicalRootId;
+                }
             }
         }
     }
@@ -917,7 +1096,14 @@ public sealed class ServerStore
 
     private void SaveLocked()
     {
-        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(_config, _jsonOptions));
+        WriteConfigFile(_config);
+    }
+
+    private void WriteConfigFile(ServerConfig config)
+    {
+        string tempPath = ConfigPath + ".tmp";
+        File.WriteAllText(tempPath, JsonSerializer.Serialize(config, _jsonOptions));
+        File.Move(tempPath, ConfigPath, overwrite: true);
     }
 
     private static int NormalizePort(int port, int fallback)
@@ -928,5 +1114,29 @@ public sealed class ServerStore
     private static string? NormalizeOptionalUrl(string? value)
     {
         return string.IsNullOrWhiteSpace(value) ? null : value.Trim().TrimEnd('/');
+    }
+
+    private static bool SamePhysicalPath(string? left, string? right)
+    {
+        if (string.IsNullOrWhiteSpace(left) || string.IsNullOrWhiteSpace(right))
+        {
+            return false;
+        }
+
+        try
+        {
+            string normalizedLeft = NormalizeRootPath(left);
+            string normalizedRight = NormalizeRootPath(right);
+            return string.Equals(normalizedLeft, normalizedRight, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return string.Equals(left.Trim(), right.Trim(), StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    private static string NormalizeRootPath(string physicalPath)
+    {
+        return Path.TrimEndingDirectorySeparator(SharedRootSafety.NormalizeConfiguredPhysicalPath(physicalPath));
     }
 }

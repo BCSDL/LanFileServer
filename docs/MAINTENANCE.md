@@ -88,13 +88,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\New-Packages.ps1
 ## 维护建议
 
 - 新增 API 时，在 `LanFileServerEndpoints.cs` 中保持认证逻辑清晰：管理接口必须检查 `auth.IsAdmin`，文件读写接口必须检查 `CanRead` / `CanWrite`。
+- 目录权限统一由 `AccessPolicy.cs` 计算。管理员不受共享目录读写上限限制；客户端有效权限取“客户端总权限、共享目录全局权限、客户端逐目录授权”三者中最低的一层。不要在单个接口里重新发明权限判断。
+- `AuthorizedClient.RestrictToAssignedRoots=false` 是旧客户端兼容模式，表示可看到全部共享目录；设为 `true` 后只能访问 `RootPermissions` 明确列出的目录。删除共享目录时必须同步清理客户端授权。
+- 同一个物理路径只能对应一个 `SharedRoot`。再次添加会更新原记录；启动配置迁移会合并历史重复项，并重映射临时分享和客户端目录授权中的旧 rootId。
 - 涉及真实文件路径时必须经过 `SafePath`，不要直接拼接用户传入路径。
 - 临时分享是操作者主动生成的一次性随机链接，只保留 token、过期时间和撤销作为主要边界；不要在创建阶段阻止系统路径或暂时不可见的路径。
 - 临时分享页提供两种多文件方式：`全部打包 ZIP` 会在服务端压缩并按一次下载计数；`直接下载所选` 会为每个勾选项目建立独立下载，每个项目各消耗一次下载次数。浏览器可能要求用户允许同一站点自动下载多个文件。
 - 敏感二维码不作为长期凭据：配对二维码只能被一个客户端请求占用，批准或拒绝后失效；临时分享二维码受有效期、最大下载次数和手动撤销共同限制。
 - 临时分享二维码继续走 HTTP；App 长期配对和后续访问优先走自签名 HTTPS，并由移动端保存 `/api/device` 或配对二维码中的证书 SHA-256 指纹。
 - 正式商用证书暂时通过 `NetworkSecurityConfig` 的 PFX、公开域名和端点映射字段预留；端口或证书变更后需要重启服务。
-- 客户端实时同步优先接入 `GET /api/events`。该接口使用 SSE，要求客户端 bearer token，事件只提示“哪里变了”，客户端仍通过原 API 刷新真实数据。
+- 客户端实时同步优先接入 `GET /api/events`。该接口使用 SSE，要求客户端 bearer token，事件只提示“哪里变了”，客户端仍通过原 API 刷新真实数据。目录和客户端事件会按当前客户端授权过滤，不得恢复为全量广播。
 - 配对前客户端没有 token，因此配对阶段使用 `GET /api/pair/events?requestId=...` 监听 `pair.status`，收到批准后再调用 `/api/pair/status` 取 token。
 - 当前事件类型包括 `device.updated`、`network-security.changed`、`roots.changed`、`files.changed`、`pair.requested`、`pair.status`、`clients.changed`、`temp-shares.changed`。
 - 移动端预览可使用 `GET /api/preview/text` 获取文本摘要、`GET /api/thumbnail` 获取图片缩略图、`GET /api/stream` 做音视频或 PDF 的 range 流式读取。
