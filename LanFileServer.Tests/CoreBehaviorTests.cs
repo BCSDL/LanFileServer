@@ -211,6 +211,45 @@ public sealed class CoreBehaviorTests
     }
 
     [Fact]
+    public void FileAccessHelpers_SafePathBlocksSymbolicLinkEscape()
+    {
+        string testRoot = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+        string sharedRoot = Path.Combine(testRoot, "shared");
+        string outsideRoot = Path.Combine(testRoot, "outside");
+        string linkPath = Path.Combine(sharedRoot, "outside-link");
+
+        try
+        {
+            Directory.CreateDirectory(sharedRoot);
+            Directory.CreateDirectory(outsideRoot);
+            File.WriteAllText(Path.Combine(outsideRoot, "secret.txt"), "secret");
+            try
+            {
+                Directory.CreateSymbolicLink(linkPath, outsideRoot);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or PlatformNotSupportedException)
+            {
+                return;
+            }
+
+            Assert.True(FileAccessHelpers.PathTraversesReparsePoint(linkPath));
+            Assert.Throws<UnauthorizedAccessException>(() =>
+                FileAccessHelpers.SafePath(sharedRoot, "outside-link/secret.txt"));
+        }
+        finally
+        {
+            if (Directory.Exists(linkPath))
+            {
+                Directory.Delete(linkPath);
+            }
+            if (Directory.Exists(testRoot))
+            {
+                Directory.Delete(testRoot, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
     public void FileAccessHelpers_ToFileItemIncludesSharedRootPermission()
     {
         string rootPath = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));

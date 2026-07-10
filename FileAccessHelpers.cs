@@ -50,7 +50,57 @@ public static class FileAccessHelpers
             throw new UnauthorizedAccessException("非法路径");
         }
 
+        EnsureNoReparsePointTraversal(rootFullPath, fullPath);
+
         return fullPath;
+    }
+
+    /// <summary>判断现有文件或目录是否为符号链接、junction 等重解析点。</summary>
+    public static bool IsReparsePoint(string path)
+    {
+        try
+        {
+            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+        }
+        catch (FileNotFoundException)
+        {
+            return false;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>判断从卷根目录到指定路径的任一现有节点是否为重解析点。</summary>
+    public static bool PathTraversesReparsePoint(string path)
+    {
+        string fullPath = Path.GetFullPath(path);
+        string? pathRoot = Path.GetPathRoot(fullPath);
+        if (string.IsNullOrWhiteSpace(pathRoot))
+        {
+            return IsReparsePoint(fullPath);
+        }
+
+        string current = pathRoot;
+        string relative = Path.GetRelativePath(pathRoot, fullPath);
+        foreach (string segment in relative.Split(
+            new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar },
+            StringSplitOptions.RemoveEmptyEntries))
+        {
+            current = Path.Combine(current, segment);
+            if (IsReparsePoint(current))
+            {
+                return true;
+            }
+
+            if (!File.Exists(current) && !Directory.Exists(current))
+            {
+                break;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>Normalizes a browser/API path into a slash-based relative path without a leading slash.</summary>
@@ -62,6 +112,37 @@ public static class FileAccessHelpers
         }
 
         return path.Replace('\\', '/').Trim().TrimStart('/');
+    }
+
+    private static void EnsureNoReparsePointTraversal(string rootFullPath, string fullPath)
+    {
+        if (PathTraversesReparsePoint(rootFullPath))
+        {
+            throw new UnauthorizedAccessException("共享路径不能使用符号链接或 junction");
+        }
+
+        string relative = Path.GetRelativePath(rootFullPath, fullPath);
+        if (relative == ".")
+        {
+            return;
+        }
+
+        string current = rootFullPath;
+        foreach (string segment in relative.Split(
+            new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar },
+            StringSplitOptions.RemoveEmptyEntries))
+        {
+            current = Path.Combine(current, segment);
+            if (IsReparsePoint(current))
+            {
+                throw new UnauthorizedAccessException("路径包含符号链接或 junction，已拒绝访问");
+            }
+
+            if (!File.Exists(current) && !Directory.Exists(current))
+            {
+                break;
+            }
+        }
     }
 
     /// <summary>Validates and trims a single file-system entry name without accepting a path.</summary>

@@ -74,6 +74,11 @@ public static class SharedRootSafety
         {
             throw new InvalidOperationException(ProtectedRootMessage);
         }
+
+        if (FileAccessHelpers.PathTraversesReparsePoint(physicalPath))
+        {
+            throw new InvalidOperationException("不要把符号链接或 junction 直接配置为共享路径，请选择真实业务文件夹。");
+        }
     }
 
     /// <summary>Returns true when the root is a drive root or protected system directory.</summary>

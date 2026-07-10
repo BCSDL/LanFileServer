@@ -494,6 +494,7 @@ public static class LanFileServerEndpoints
             }
 
             var items = Directory.GetFileSystemEntries(fullPath)
+                .Where(p => !FileAccessHelpers.IsReparsePoint(p))
                 .Select(p => FileAccessHelpers.ToFileItem(root, p, effectivePermission))
                 .ToList();
 
