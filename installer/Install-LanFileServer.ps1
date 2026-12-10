@@ -198,6 +198,7 @@ function Get-ConfiguredNetwork {
         HttpsPort = 5443
         EnableHttp = $true
         EnableHttps = $true
+        DeploymentMode = "lan"
     }
 
     $configPath = Join-Path $ConfigDir "lanfileserver.config.json"
@@ -221,6 +222,9 @@ function Get-ConfiguredNetwork {
                 }
                 if ([string]::Equals([string]$security.HttpsMode, "disabled", [StringComparison]::OrdinalIgnoreCase)) {
                     $result.EnableHttps = $false
+                }
+                if ($security.DeploymentMode) {
+                    $result.DeploymentMode = [string]$security.DeploymentMode
                 }
             }
         } catch {
@@ -266,15 +270,19 @@ function Register-FirewallRules {
         [int]$HttpPort,
         [int]$HttpsPort,
         [bool]$EnableHttp,
-        [bool]$EnableHttps
+        [bool]$EnableHttps,
+        [string]$DeploymentMode
     )
 
     Remove-FirewallRules
-    if ($EnableHttp) {
+    if ($DeploymentMode -eq "lan" -and $EnableHttp) {
         & netsh.exe advfirewall firewall add rule name="LanFileServer HTTP" dir=in action=allow program="$Exe" enable=yes profile=any protocol=TCP localport=$HttpPort remoteip=localsubnet | Out-Null
     }
-    if ($EnableHttps) {
+    if ($DeploymentMode -eq "lan" -and $EnableHttps) {
         & netsh.exe advfirewall firewall add rule name="LanFileServer HTTPS" dir=in action=allow program="$Exe" enable=yes profile=any protocol=TCP localport=$HttpsPort remoteip=localsubnet | Out-Null
+    }
+    if ($DeploymentMode -eq "publicdirect" -and $EnableHttps) {
+        & netsh.exe advfirewall firewall add rule name="LanFileServer HTTPS" dir=in action=allow program="$Exe" enable=yes profile=any protocol=TCP localport=$HttpsPort remoteip=any | Out-Null
     }
     & netsh.exe advfirewall firewall add rule name="LanFileServer Discovery UDP" dir=in action=allow program="$Exe" enable=yes profile=any protocol=UDP localport=50501 remoteip=localsubnet | Out-Null
 }
@@ -297,7 +305,7 @@ $network = Get-ConfiguredNetwork $configDir
 
 Run-Sc create LanFileServer binPath= $binPath start= auto DisplayName= "LanFileServer"
 Run-Sc description LanFileServer "LAN file access backend service"
-Register-FirewallRules $exe $network.HttpPort $network.HttpsPort $network.EnableHttp $network.EnableHttps
+Register-FirewallRules $exe $network.HttpPort $network.HttpsPort $network.EnableHttp $network.EnableHttps $network.DeploymentMode
 
 $menuTargets = @(
     "HKLM\Software\Classes\*\shell\LanFileServerTempShare",
@@ -325,5 +333,5 @@ Write-Host "App: $installDir"
 Write-Host "Config: $configDir"
 Write-Host "Service: LanFileServer"
 Write-Host "Context menu: Share with LanFileServer"
-Write-Host "Firewall: HTTP=$($network.EnableHttp):$($network.HttpPort), HTTPS=$($network.EnableHttps):$($network.HttpsPort), UDP 50501 for local subnet"
+Write-Host "Firewall mode: $($network.DeploymentMode); HTTP=$($network.EnableHttp):$($network.HttpPort), HTTPS=$($network.EnableHttps):$($network.HttpsPort), UDP 50501 local subnet only"
 Write-Host "URL protocol: lanfileserver://"

@@ -16,6 +16,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="LanFileServer.Tests" />
     <Compile Remove="LanFileServer.Tests\**" />
     <Content Remove="lanfileserver.config.json" />
     <Content Remove="dist\**" />

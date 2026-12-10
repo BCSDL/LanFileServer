@@ -56,14 +56,6 @@ function Copy-OptionalItem {
     }
 }
 
-function Remove-IfExists {
-    param([string]$Path)
-
-    if (Test-Path -LiteralPath $Path) {
-        Remove-Item -LiteralPath $Path -Recurse -Force
-    }
-}
-
 function Get-ZipEntryNames {
     param($Archive)
 
@@ -73,7 +65,8 @@ function Get-ZipEntryNames {
 Assert-Tool "dotnet"
 
 try {
-    Remove-IfExists $packageRoot
+    New-Item -ItemType Directory -Path $packageRoot | Out-Null
+    $created = $true
     New-Item -ItemType Directory -Path $installStage -Force | Out-Null
     New-Item -ItemType Directory -Path $devStage -Force | Out-Null
 
@@ -98,7 +91,9 @@ try {
     Copy-RequiredItem (Join-Path $repoRoot "LanFileServer.Setup.cmd") $installStage
     Copy-RequiredItem (Join-Path $repoRoot "LanFileServer.Uninstall.cmd") $installStage
     Copy-RequiredItem (Join-Path $repoRoot "README.md") $installStage
-    Remove-IfExists $InstallZip
+    Copy-RequiredItem (Join-Path $repoRoot "CHANGELOG.md") $installStage
+    New-Item -ItemType Directory -Path (Join-Path $installStage "docs") -Force | Out-Null
+    Copy-RequiredItem (Join-Path $repoRoot "docs\PUBLIC_DEPLOYMENT.md") (Join-Path $installStage "docs")
     Compress-Archive -Path (Join-Path $installStage "*") -DestinationPath $InstallZip -Force
 
     Step "Create development package"
@@ -111,7 +106,9 @@ try {
         "AccessPolicy.cs",
         "AppPaths.cs",
         "CertificateHelpers.cs",
+        "CHANGELOG.md",
         "DesktopLauncher.cs",
+        "DeploymentSecurity.cs",
         "DiscoveryBroadcastService.cs",
         "FileAccessHelpers.cs",
         "HtmlPages.cs",
@@ -123,21 +120,24 @@ try {
         "LanFileServer.Uninstall.cmd",
         "LanFileServerEndpoints.cs",
         "LanFileServerStartup.cs",
+        "LocalSecretProtector.cs",
         "Models.cs",
         "PreviewHelpers.cs",
         "Program.cs",
         "QrCodeHelpers.cs",
         "README.md",
+        "ReverseProxyConfigGenerator.cs",
         "SecurityHelpers.cs",
         "ServerEventHub.cs",
         "ServerStore.cs",
         "SharedRootSafety.cs",
         "SharedRootWatcherService.cs",
-        "WindowsIntegration.cs"
+        "WindowsIntegration.cs",
+        "ZipDownload.cs"
     )
 
     foreach ($file in $devRootFiles) {
-        Copy-OptionalItem (Join-Path $repoRoot $file) $devStage
+        Copy-RequiredItem (Join-Path $repoRoot $file) $devStage
     }
 
     foreach ($directory in @(".github", "docs", "installer", "Properties", "scripts")) {
@@ -148,8 +148,8 @@ try {
     New-Item -ItemType Directory -Path $testStage -Force | Out-Null
     Copy-RequiredItem (Join-Path $repoRoot "LanFileServer.Tests\LanFileServer.Tests.csproj") $testStage
     Copy-RequiredItem (Join-Path $repoRoot "LanFileServer.Tests\CoreBehaviorTests.cs") $testStage
+    Copy-RequiredItem (Join-Path $repoRoot "LanFileServer.Tests\TransferTests.cs") $testStage
 
-    Remove-IfExists $DevZip
     Compress-Archive -Path (Join-Path $devStage "*") -DestinationPath $DevZip -Force
 
     Step "Verify packages"
@@ -166,6 +166,11 @@ try {
 
         if (-not ($devEntries -contains "scripts/New-Packages.ps1")) {
             throw "Development package is missing scripts/New-Packages.ps1"
+        }
+        foreach ($requiredSource in $devRootFiles + @("LanFileServer.Tests/TransferTests.cs", "LanFileServer.Tests/CoreBehaviorTests.cs", "docs/PUBLIC_DEPLOYMENT.md", ".github/workflows/ci.yml")) {
+            if (-not ($devEntries -contains $requiredSource)) {
+                throw "Development package is missing $requiredSource"
+            }
         }
 
         $devExeCount = ($devEntries | Where-Object { $_ -like "*.exe" } | Measure-Object).Count
@@ -189,5 +194,7 @@ try {
     }
 }
 finally {
-    Remove-IfExists $packageRoot
+    if ($created -and ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($packageRoot)) -eq [IO.Path]::GetTempPath().TrimEnd('\', '/'))) {
+        Remove-Item -LiteralPath $packageRoot -Recurse -Force
+    }
 }

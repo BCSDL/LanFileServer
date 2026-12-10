@@ -20,6 +20,10 @@ dotnet publish (Join-Path $repoRoot "LanFileServer.csproj") `
     -p:EnableCompressionInSingleFile=true `
     -o $OutputDir
 
+if ($LASTEXITCODE -ne 0) {
+    throw "Publish failed with exit code $LASTEXITCODE"
+}
+
 Write-Host ""
 Write-Host "Publish complete: $OutputDir"
 Write-Host "Next: run LanFileServer.Setup.cmd as Administrator."

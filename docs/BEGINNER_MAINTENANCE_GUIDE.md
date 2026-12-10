@@ -47,17 +47,17 @@ LanFileServer.Uninstall.cmd
 
 ## 3. HTTP 和 HTTPS 怎么设计
 
-当前项目同时保留 HTTP 和 HTTPS。
+当前项目支持局域网、公网直连和反向代理三种模式。以下 HTTP 与自签名 HTTPS 说明主要针对默认的局域网模式；公网完整步骤见 `PUBLIC_DEPLOYMENT.md`。
 
 ### HTTP 用途
 
-HTTP 主要用于：
+局域网 HTTP 主要用于：
 
 - 管理页面。
 - 临时分享二维码。
 - 旧版移动端兼容。
 
-临时分享二维码继续使用 HTTP，是因为普通客户扫码下载时通常不会安装证书。自签名 HTTPS 在浏览器里会有安全警告，反而会让普通用户困惑。
+局域网临时分享可以继续使用 HTTP，因为普通客户不会安装自签名证书。公网模式不允许明文临时分享，必须通过正式证书或反向代理提供 HTTPS。
 
 ### 自签名 HTTPS 用途
 
@@ -86,7 +86,7 @@ HTTP 主要用于：
 3. App 访问 HTTPS 时允许这张自签名证书，但必须校验证书指纹等于保存的指纹。
 4. 如果指纹变化，App 应该提示用户“服务器证书变化，请重新确认或重新配对”。
 
-### 正式证书预留
+### 正式证书与反向代理
 
 以后正式商用时，可能会有域名和正式证书，例如：
 
@@ -94,23 +94,24 @@ HTTP 主要用于：
 https://files.example.com
 ```
 
-当前项目已经预留：
+当前项目已经实现：
 
 - `NetworkSecurityConfig.HttpsMode`
 - `NetworkSecurityConfig.PfxPath`
-- `NetworkSecurityConfig.PfxPassword`
+- `NetworkSecurityConfig.ProtectedPfxPassword`
+- `NetworkSecurityConfig.DeploymentMode`
+- `NetworkSecurityConfig.ReverseProxyProvider`
+- `NetworkSecurityConfig.AdminAccessMode`
+- `NetworkSecurityConfig.TrustedProxyAddresses`
+- `NetworkSecurityConfig.AllowedHosts`
+- `NetworkSecurityConfig.AllowedCorsOrigins`
 - `NetworkSecurityConfig.PublicHttpsBaseUrl`
 - `NetworkSecurityConfig.PublicHttpBaseUrl`
 - `NetworkSecurityConfig.Endpoints`
 - `/api/admin/network-security`
+- `/api/admin/network-security/proxy-config`
 
-后续维护者可以继续做：
-
-- 管理页面上传 PFX。
-- 管理页面选择证书模式。
-- 反向代理域名映射。
-- 不同接口绑定不同域名。
-- 关闭 HTTP，只保留正式 HTTPS。
+管理员可以在管理页面选择公网直连或反向代理。公网直连会验证 PFX 私钥、域名与有效期；反向代理可以生成 Caddy、IIS、Nginx 或自定义模板。反向代理后端只监听回环地址，管理路径不会通过公网代理开放。
 
 ## 4. 移动端应该怎么接
 
@@ -270,16 +271,18 @@ LanFileServer.Setup.cmd
 
 App 不应该要求系统信任这个证书，而应该做证书指纹固定。
 
-### 临时分享为什么不用自签名 HTTPS
+### 临时分享为什么在局域网不用自签名 HTTPS
 
-因为普通客户扫码下载时不会安装证书。自签名 HTTPS 会让浏览器弹警告。当前策略是：
+因为普通客户扫码下载时不会安装证书。自签名 HTTPS 会让浏览器弹警告。局域网策略是：
 
 - 临时分享：HTTP + 随机 key + 过期 + 下载次数限制。
 - App 长期访问：自签名 HTTPS + 证书指纹固定。
 
+公网策略是：临时分享和 App API 全部使用公共 HTTPS，不能回退到 HTTP。
+
 ### 正式商用怎么办
 
-正式商用建议使用域名和正式证书。当前代码已经预留 PFX 和公开域名字段，但管理页面上传证书、域名验证、反向代理映射还需要后续开发。
+正式商用建议使用域名和正式证书。当前代码已经实现 PFX 公网直连、Caddy/IIS/Nginx 反向代理模板、可信代理、Host/CORS 校验、管理面隔离、限流和 token 到期。上线前仍要由管理员完成 DNS、路由器端口映射、代理安装和外网验证。
 
 ## 8. 不要轻易改的地方
 

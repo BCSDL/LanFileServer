@@ -1,4 +1,3 @@
-using System.IO.Compression;
 using Microsoft.AspNetCore.StaticFiles;
 
 namespace LanFileServer;
@@ -8,18 +7,12 @@ namespace LanFileServer;
 /// </summary>
 public static class FileAccessHelpers
 {
-    private static readonly EnumerationOptions RecursiveZipEnumeration = new()
-    {
-        RecurseSubdirectories = true,
-        IgnoreInaccessible = true,
-        AttributesToSkip = FileAttributes.ReparsePoint
-    };
+    private static readonly FileExtensionContentTypeProvider ContentTypes = new();
 
     /// <summary>Creates a file result with content-type detection and range support.</summary>
     public static IResult FileResult(string fullPath, bool download)
     {
-        var provider = new FileExtensionContentTypeProvider();
-        if (!provider.TryGetContentType(fullPath, out string? contentType))
+        if (!ContentTypes.TryGetContentType(fullPath, out string? contentType))
         {
             contentType = "application/octet-stream";
         }
@@ -199,117 +192,37 @@ public static class FileAccessHelpers
             .ToList();
     }
 
-    /// <summary>Adds a shared-root file or folder to a zip archive.</summary>
-    public static void AddToZip(ZipArchive archive, SharedRoot root, string fullPath, HashSet<string> addedEntries)
+    internal static bool IsUploadStage(string path)
     {
-        if (File.Exists(fullPath))
-        {
-            AddFileToZip(archive, root, fullPath, addedEntries);
-            return;
-        }
-
-        if (!Directory.Exists(fullPath))
-        {
-            return;
-        }
-
-        AddDirectoryToZip(archive, root, fullPath, addedEntries);
-        foreach (var directory in Directory.EnumerateDirectories(fullPath, "*", RecursiveZipEnumeration))
-        {
-            AddDirectoryToZip(archive, root, directory, addedEntries);
-        }
-
-        foreach (var file in Directory.EnumerateFiles(fullPath, "*", RecursiveZipEnumeration))
-        {
-            AddFileToZip(archive, root, file, addedEntries);
-        }
+        string name = Path.GetFileName(path);
+        return name.StartsWith(".lfs-", StringComparison.OrdinalIgnoreCase) &&
+            name.EndsWith(".part", StringComparison.OrdinalIgnoreCase) &&
+            name.Length == 42 && Guid.TryParseExact(name.AsSpan(5, 32), "N", out _);
     }
 
-    /// <summary>Adds an arbitrary physical file or folder to a temporary-share zip archive.</summary>
-    public static void AddDirectPathToZip(
-        ZipArchive archive,
-        string fullPath,
-        HashSet<string> addedEntries,
-        string? baseNameOverride = null)
+    /// <summary>在目标目录暂存上传，完整写入并关闭文件后才替换原件。</summary>
+    public static async Task SaveUploadAsync(Stream source, string destination, CancellationToken cancellationToken)
     {
-        string baseName = string.IsNullOrWhiteSpace(baseNameOverride)
-            ? Path.GetFileName(fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
-            : baseNameOverride.Trim().TrimEnd('/');
-
-        if (File.Exists(fullPath))
+        cancellationToken.ThrowIfCancellationRequested();
+        string directory = Path.GetDirectoryName(destination)!;
+        Directory.CreateDirectory(directory);
+        string stage = Path.Combine(directory, $".lfs-{Guid.NewGuid():N}.part");
+        var output = new FileStream(stage, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+            65536, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        try
         {
-            AddDirectFileToZip(archive, fullPath, baseName, addedEntries);
-            return;
-        }
-
-        if (!Directory.Exists(fullPath))
-        {
-            return;
-        }
-
-        string directoryEntry = baseName.TrimEnd('/') + "/";
-        if (addedEntries.Add(directoryEntry))
-        {
-            archive.CreateEntry(directoryEntry);
-        }
-
-        foreach (var directory in Directory.EnumerateDirectories(fullPath, "*", RecursiveZipEnumeration))
-        {
-            string relative = Path.GetRelativePath(fullPath, directory).Replace("\\", "/");
-            string entryName = $"{baseName}/{relative}/";
-            if (addedEntries.Add(entryName))
+            await using (output)
             {
-                archive.CreateEntry(entryName);
+                await source.CopyToAsync(output, cancellationToken);
+                await output.FlushAsync(cancellationToken);
             }
+            cancellationToken.ThrowIfCancellationRequested();
+            File.Move(stage, destination, overwrite: true);
         }
-
-        foreach (var file in Directory.EnumerateFiles(fullPath, "*", RecursiveZipEnumeration))
+        catch
         {
-            string relative = Path.GetRelativePath(fullPath, file).Replace("\\", "/");
-            AddDirectFileToZip(archive, file, $"{baseName}/{relative}", addedEntries);
+            File.Delete(stage);
+            throw;
         }
-    }
-
-    private static string ZipEntryName(SharedRoot root, string fullPath)
-    {
-        string relative = Path.GetRelativePath(root.PhysicalPath, fullPath).Replace("\\", "/");
-        string rootName = string.IsNullOrWhiteSpace(root.Name) ? root.Id : root.Name;
-        return relative == "." ? $"{rootName}/" : $"{rootName}/{relative}";
-    }
-
-    private static void AddDirectoryToZip(ZipArchive archive, SharedRoot root, string fullPath, HashSet<string> addedEntries)
-    {
-        string entryName = ZipEntryName(root, fullPath).TrimEnd('/') + "/";
-        if (addedEntries.Add(entryName))
-        {
-            archive.CreateEntry(entryName);
-        }
-    }
-
-    private static void AddFileToZip(ZipArchive archive, SharedRoot root, string fullPath, HashSet<string> addedEntries)
-    {
-        string entryName = ZipEntryName(root, fullPath);
-        if (!addedEntries.Add(entryName))
-        {
-            return;
-        }
-
-        var entry = archive.CreateEntry(entryName, CompressionLevel.Fastest);
-        using var entryStream = entry.Open();
-        using var fileStream = File.OpenRead(fullPath);
-        fileStream.CopyTo(entryStream);
-    }
-
-    private static void AddDirectFileToZip(ZipArchive archive, string fullPath, string entryName, HashSet<string> addedEntries)
-    {
-        if (!addedEntries.Add(entryName))
-        {
-            return;
-        }
-
-        var entry = archive.CreateEntry(entryName, CompressionLevel.Fastest);
-        using var entryStream = entry.Open();
-        using var fileStream = File.OpenRead(fullPath);
-        fileStream.CopyTo(entryStream);
     }
 }

@@ -63,7 +63,7 @@ public sealed class SharedRootWatcherService : BackgroundService
 
     private void SyncWatchers()
     {
-        var activeRoots = _store.Snapshot().SharedRoots
+        var activeRoots = _store.RootSnapshot()
             .Where(root => Directory.Exists(root.PhysicalPath))
             .Where(root => !SharedRootSafety.IsProtectedSharedRoot(root.PhysicalPath))
             .ToDictionary(root => root.Id, StringComparer.OrdinalIgnoreCase);
@@ -138,6 +138,10 @@ public sealed class SharedRootWatcherService : BackgroundService
 
     private void TrackChange(string rootId, string rootName, string rootPath, string fullPath, string change)
     {
+        if (FileAccessHelpers.IsUploadStage(fullPath))
+        {
+            return;
+        }
         string relativePath = ToRelativePath(rootPath, fullPath);
         var pending = _pendingChanges.GetOrAdd(rootId, _ => new PendingRootChange(rootId, rootName));
         pending.RootName = rootName;

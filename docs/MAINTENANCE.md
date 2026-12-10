@@ -20,6 +20,9 @@
 - `DiscoveryBroadcastService.cs`：局域网 UDP 设备广播。
 - `Models.cs`：配置、授权、共享路径、临时分享和请求模型。
 - `SecurityHelpers.cs`：token、id、配对码、hash 等安全辅助方法。
+- `DeploymentSecurity.cs`：可信代理、Host、管理员网络、HTTPS、CORS、安全响应头和限流边界。
+- `ReverseProxyConfigGenerator.cs`：Caddy、IIS、Nginx 与自定义代理模板。
+- `LocalSecretProtector.cs`：使用 Windows DPAPI 保护 PFX 密码。
 - `installer/`：安装、卸载、发布脚本。
 - `scripts/New-Packages.ps1`：生成安装包和开发包；开发包会包含该脚本本身，便于后续维护者继续打包。
 
@@ -96,8 +99,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\New-Packages.ps1
 - 临时分享是操作者主动生成的一次性随机链接，只保留 token、过期时间和撤销作为主要边界；不要在创建阶段阻止系统路径或暂时不可见的路径。
 - 临时分享页提供两种多文件方式：`全部打包 ZIP` 会在服务端压缩并按一次下载计数；`直接下载所选` 会为每个勾选项目建立独立下载，每个项目各消耗一次下载次数。浏览器可能要求用户允许同一站点自动下载多个文件。
 - 敏感二维码不作为长期凭据：配对二维码只能被一个客户端请求占用，批准或拒绝后失效；临时分享二维码受有效期、最大下载次数和手动撤销共同限制。
-- 临时分享二维码继续走 HTTP；App 长期配对和后续访问优先走自签名 HTTPS，并由移动端保存 `/api/device` 或配对二维码中的证书 SHA-256 指纹。
-- 正式商用证书暂时通过 `NetworkSecurityConfig` 的 PFX、公开域名和端点映射字段预留；端口或证书变更后需要重启服务。
+- 局域网模式的临时分享可继续走 HTTP；公网直连和反向代理模式统一使用公共 HTTPS，绝不能把随机 URL 当作传输加密。
+- 公网直连必须使用匹配域名且至少还有 7 天有效期的 PFX；PFX 密码只保存 DPAPI 密文。反向代理模式只信任回环代理，并强制管理面仅本机。
+- 管理员 token 也不再以明文写入 JSON：配置只保存 DPAPI 密文和 SHA-256 hash，浏览器通过 URL fragment 接收后只放在当前标签页的 `sessionStorage`。
+- `DeploymentSecurity` 是公网零信任执行层。不要绕过它单独新增公网监听；新增高成本接口还要挂接配对、管理或传输限流策略。
+- 客户端 token 默认 180 天到期。旧配置会迁移出宽限期；管理员可以延期，过期或撤销后所有 API 都必须返回 `401`。
+- 配对码在局域网是短数字码，在公网模式是高熵随机值；批准后的明文 token 最多在内存中保留 5 分钟。
+- 公网模式配置采用事务保存，验证失败不得改变运行中的旧配置。配置每次原子写入前还会保存 `.bak` 备份。
 - 客户端实时同步优先接入 `GET /api/events`。该接口使用 SSE，要求客户端 bearer token，事件只提示“哪里变了”，客户端仍通过原 API 刷新真实数据。目录和客户端事件会按当前客户端授权过滤，不得恢复为全量广播。
 - 配对前客户端没有 token，因此配对阶段使用 `GET /api/pair/events?requestId=...` 监听 `pair.status`，收到批准后再调用 `/api/pair/status` 取 token。
 - 当前事件类型包括 `device.updated`、`network-security.changed`、`roots.changed`、`files.changed`、`pair.requested`、`pair.status`、`clients.changed`、`temp-shares.changed`。
@@ -108,3 +116,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\New-Packages.ps1
 - 改动安装脚本后先运行 `LanFileServer.Check.cmd`，避免再次出现脚本编码或语法错误。
 
 更详细的接手指南见 `docs/BEGINNER_MAINTENANCE_GUIDE.md`。
+公网部署步骤见 `docs/PUBLIC_DEPLOYMENT.md`。

@@ -5,7 +5,7 @@
 3. 安装器会复制程序到 `C:\ProgramData\LanFileServer\App`。
 4. 安装器会注册并启动 `LanFileServer` Windows 服务，设置开机自启动。
 5. 安装器会注册资源管理器右键菜单：`用 LanFileServer 临时分享`。
-6. 安装器会添加 Windows 防火墙入站规则，允许本地子网访问服务端 HTTP 端口和发现端口。
+6. 安装器会按已保存的部署模式重建防火墙：局域网端口只允许本地子网，公网直连只开放正式 HTTPS，反向代理不会开放 LanFileServer 后端 TCP 端口；UDP 发现始终只允许本地子网。
 
 已经安装过时，可以再次以管理员身份运行 `LanFileServer.Setup.cmd`。安装器会先卸载旧服务、旧右键菜单、旧协议和旧防火墙规则，再复制程序文件并重建服务；配置文件会保留，不需要先手动卸载。
 
@@ -16,6 +16,8 @@
 `C:\ProgramData\LanFileServer\App\LanFileServer.exe`
 
 双击会打开管理器；后台服务会常驻运行。
+
+配置域名、PFX 或 Caddy/IIS/Nginx 前，请阅读安装包中的 `docs\PUBLIC_DEPLOYMENT.md`。保存网络配置后要再次运行 setup，使监听方式和防火墙规则同步更新。
 
 卸载服务和右键菜单时，以管理员身份运行 `Uninstall-LanFileServer.cmd`。配置文件会保留在：
 

@@ -1,16 +1,44 @@
 using System.Net;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using Microsoft.Extensions.Hosting.WindowsServices;
 
 namespace LanFileServer;
 
 /// <summary>管理 HTTPS 证书的生成、加载和指纹计算。</summary>
 public static class CertificateHelpers
 {
+    /// <summary>验证公网直连 PFX 是否可读取、含私钥、未过期并匹配配置域名。</summary>
+    public static void ValidatePublicPfx(string path, string? password, string host)
+    {
+        using X509Certificate2 certificate = LoadPfx(path, password, X509KeyStorageFlags.EphemeralKeySet);
+        DateTime now = DateTime.UtcNow;
+        if (!certificate.HasPrivateKey)
+        {
+            throw new InvalidOperationException("PFX 证书不包含私钥");
+        }
+        if (certificate.NotBefore.ToUniversalTime() > now || certificate.NotAfter.ToUniversalTime() <= now.AddDays(7))
+        {
+            throw new InvalidOperationException("PFX 证书尚未生效或将在 7 天内过期");
+        }
+        if (!certificate.MatchesHostname(host, allowWildcards: true, allowCommonName: false))
+        {
+            throw new InvalidOperationException($"PFX 证书不匹配公网域名 {host}");
+        }
+    }
+
     /// <summary>根据配置加载当前 HTTPS 证书；自签名模式会在缺失时自动生成。</summary>
     public static X509Certificate2? LoadHttpsCertificate(ServerStore store)
     {
-        var config = store.Snapshot();
+        // Windows TLS 监听器需要可供 Schannel 打开的密钥。证书释放时清理本次导入的密钥。
+        return LoadHttpsCertificate(store, WindowsServiceHelpers.IsWindowsService()
+            ? X509KeyStorageFlags.MachineKeySet
+            : X509KeyStorageFlags.UserKeySet);
+    }
+
+    private static X509Certificate2? LoadHttpsCertificate(ServerStore store, X509KeyStorageFlags flags)
+    {
+        var config = store.DeviceSnapshot();
         var security = config.NetworkSecurity;
         if (!security.EnableHttps || string.Equals(security.HttpsMode, HttpsModes.Disabled, StringComparison.OrdinalIgnoreCase))
         {
@@ -24,10 +52,11 @@ public static class CertificateHelpers
                 throw new InvalidOperationException("HTTPS PFX 模式需要配置 PfxPath。");
             }
 
-            return LoadPfx(security.PfxPath, security.PfxPassword);
+            string? password = LocalSecretProtector.Unprotect(security.ProtectedPfxPassword) ?? security.PfxPassword;
+            return LoadPfx(security.PfxPath, password, flags);
         }
 
-        return LoadOrCreateSelfSigned(config.ServerName);
+        return LoadOrCreateSelfSigned(config.ServerName, flags);
     }
 
     /// <summary>返回当前 HTTPS 证书的公开元数据，失败时返回不可用状态。</summary>
@@ -35,7 +64,7 @@ public static class CertificateHelpers
     {
         try
         {
-            using X509Certificate2? certificate = LoadHttpsCertificate(store);
+            using X509Certificate2? certificate = LoadHttpsCertificate(store, X509KeyStorageFlags.EphemeralKeySet);
             if (certificate == null)
             {
                 return new HttpsCertificateInfo { Available = false };
@@ -59,7 +88,7 @@ public static class CertificateHelpers
         return Convert.ToHexString(SHA256.HashData(certificate.RawData)).ToLowerInvariant();
     }
 
-    private static X509Certificate2 LoadPfx(string path, string? password)
+    private static X509Certificate2 LoadPfx(string path, string? password, X509KeyStorageFlags flags)
     {
         string fullPath = Path.GetFullPath(path);
         if (!File.Exists(fullPath))
@@ -67,19 +96,14 @@ public static class CertificateHelpers
             throw new FileNotFoundException("找不到配置的 HTTPS PFX 证书。", fullPath);
         }
 
-        return X509CertificateLoader.LoadPkcs12FromFile(
-            fullPath,
-            password,
-            X509KeyStorageFlags.MachineKeySet |
-            X509KeyStorageFlags.PersistKeySet |
-            X509KeyStorageFlags.Exportable);
+        return X509CertificateLoader.LoadPkcs12FromFile(fullPath, password, flags);
     }
 
-    private static X509Certificate2 LoadOrCreateSelfSigned(string serverName)
+    private static X509Certificate2 LoadOrCreateSelfSigned(string serverName, X509KeyStorageFlags flags)
     {
         if (File.Exists(AppPaths.SelfSignedCertificatePath))
         {
-            var existing = LoadPfx(AppPaths.SelfSignedCertificatePath, null);
+            var existing = LoadPfx(AppPaths.SelfSignedCertificatePath, null, flags);
             if (existing.NotAfter.ToUniversalTime() > DateTime.UtcNow.AddDays(30))
             {
                 return existing;
@@ -92,7 +116,7 @@ public static class CertificateHelpers
         using X509Certificate2 generated = CreateSelfSigned(serverName);
         byte[] pfx = generated.Export(X509ContentType.Pkcs12);
         File.WriteAllBytes(AppPaths.SelfSignedCertificatePath, pfx);
-        return LoadPfx(AppPaths.SelfSignedCertificatePath, null);
+        return LoadPfx(AppPaths.SelfSignedCertificatePath, null, flags);
     }
 
     private static X509Certificate2 CreateSelfSigned(string serverName)
@@ -132,10 +156,10 @@ public static class CertificateHelpers
         return X509CertificateLoader.LoadPkcs12(
             certificate.Export(X509ContentType.Pkcs12),
             null,
-            X509KeyStorageFlags.Exportable);
+            X509KeyStorageFlags.EphemeralKeySet | X509KeyStorageFlags.Exportable);
     }
 
-    private static HttpsCertificateInfo FromCertificate(X509Certificate2 certificate)
+    internal static HttpsCertificateInfo FromCertificate(X509Certificate2 certificate)
     {
         return new HttpsCertificateInfo
         {

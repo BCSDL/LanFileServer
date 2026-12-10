@@ -44,12 +44,23 @@ public sealed class DiscoveryBroadcastService : BackgroundService
 
     private async Task BroadcastOnce(CancellationToken cancellationToken)
     {
-        var config = _store.Snapshot();
+        var config = _store.DeviceSnapshot();
+        NetworkSecurityConfig security = config.NetworkSecurity;
         string host = NetworkHelpers.GetLocalIPv4();
-        var certificate = CertificateHelpers.GetHttpsCertificateInfo(_store);
-        bool httpsAvailable = config.NetworkSecurity.EnableHttps &&
-            !string.Equals(config.NetworkSecurity.HttpsMode, HttpsModes.Disabled, StringComparison.OrdinalIgnoreCase) &&
-            certificate.Available;
+        bool proxyMode = security.DeploymentMode == DeploymentModes.ReverseProxy;
+        bool publicMode = security.DeploymentMode != DeploymentModes.Lan;
+        var certificate = proxyMode
+            ? new HttpsCertificateInfo { Available = false }
+            : _store.ListenerCertificate ?? CertificateHelpers.GetHttpsCertificateInfo(_store);
+        bool httpsAvailable = proxyMode
+            ? !string.IsNullOrWhiteSpace(security.PublicHttpsBaseUrl)
+            : security.EnableHttps && security.HttpsMode != HttpsModes.Disabled && certificate.Available;
+        string httpsBaseUrl = publicMode && !string.IsNullOrWhiteSpace(security.PublicHttpsBaseUrl)
+            ? security.PublicHttpsBaseUrl
+            : $"https://{host}:{security.HttpsPort}";
+        string? certificateFingerprint = !proxyMode && security.HttpsMode == HttpsModes.SelfSigned
+            ? certificate.FingerprintSha256
+            : null;
         var payload = new
         {
             scheme = "lan-file-access",
@@ -61,20 +72,22 @@ public sealed class DiscoveryBroadcastService : BackgroundService
             discoveryPort = BroadcastPort,
             http = new
             {
-                enabled = config.NetworkSecurity.EnableHttp,
+                enabled = !publicMode && security.EnableHttp,
                 port = config.Port,
                 baseUrl = $"http://{host}:{config.Port}"
             },
             https = new
             {
                 enabled = httpsAvailable,
-                port = config.NetworkSecurity.HttpsPort,
-                mode = config.NetworkSecurity.HttpsMode,
-                baseUrl = $"https://{host}:{config.NetworkSecurity.HttpsPort}",
-                certificateFingerprint = certificate.FingerprintSha256
+                port = Uri.TryCreate(httpsBaseUrl, UriKind.Absolute, out Uri? httpsUri)
+                    ? httpsUri.Port
+                    : security.HttpsPort,
+                mode = proxyMode ? "proxy" : security.HttpsMode,
+                baseUrl = httpsBaseUrl,
+                certificateFingerprint
             },
             preferredAppBaseUrl = httpsAvailable
-                ? $"https://{host}:{config.NetworkSecurity.HttpsPort}"
+                ? httpsBaseUrl
                 : $"http://{host}:{config.Port}"
         };
 

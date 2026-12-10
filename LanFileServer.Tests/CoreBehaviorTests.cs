@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace LanFileServer.Tests;
 
-public sealed class CoreBehaviorTests
+public sealed partial class CoreBehaviorTests
 {
     [Theory]
     [InlineData(null, Permissions.ReadOnly)]
@@ -298,7 +298,7 @@ public sealed class CoreBehaviorTests
     }
 
     [Fact]
-    public void FileAccessHelpers_AddDirectPathToZipKeepsDuplicateFileNamesDistinct()
+    public async Task ZipDownload_KeepsDuplicateFileNamesDistinct()
     {
         string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
 
@@ -314,12 +314,10 @@ public sealed class CoreBehaviorTests
             File.WriteAllText(secondFile, "second");
 
             using var memoryStream = new MemoryStream();
-            var added = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            using (var archive = new ZipArchive(memoryStream, ZipArchiveMode.Create, leaveOpen: true))
-            {
-                FileAccessHelpers.AddDirectPathToZip(archive, firstFile, added, "01-result.txt");
-                FileAccessHelpers.AddDirectPathToZip(archive, secondFile, added, "02-result.txt");
-            }
+            var zip = new ZipDownload(CancellationToken.None);
+            Assert.True(zip.Add(firstFile, "01-result.txt"));
+            Assert.True(zip.Add(secondFile, "02-result.txt"));
+            await zip.WriteAsync(memoryStream);
 
             memoryStream.Position = 0;
             using var readArchive = new ZipArchive(memoryStream, ZipArchiveMode.Read);
@@ -866,6 +864,9 @@ public sealed class CoreBehaviorTests
             Assert.True(File.Exists(AppPaths.SelfSignedCertificatePath));
             Assert.True(certificate.HasPrivateKey);
             Assert.Equal(64, CertificateHelpers.CertificateFingerprintSha256(certificate).Length);
+            var info = CertificateHelpers.GetHttpsCertificateInfo(store);
+            Assert.True(info.Available);
+            Assert.Equal(CertificateHelpers.CertificateFingerprintSha256(certificate), info.FingerprintSha256);
         }
         finally
         {
@@ -1036,7 +1037,10 @@ public sealed class CoreBehaviorTests
             Assert.True(File.Exists(Path.Combine(tempDirectory, "lanfileserver.config.json")));
             Assert.Equal(AppPaths.DefaultPort, snapshot.Port);
             Assert.StartsWith("server-", snapshot.ServerId, StringComparison.Ordinal);
-            Assert.NotEmpty(snapshot.AdminToken);
+            Assert.Empty(snapshot.AdminToken);
+            Assert.NotEmpty(snapshot.AdminTokenHash);
+            Assert.NotEmpty(snapshot.ProtectedAdminToken);
+            Assert.NotEmpty(store.AdminToken);
         }
         finally
         {
@@ -1047,6 +1051,181 @@ public sealed class CoreBehaviorTests
                 Directory.Delete(tempDirectory, recursive: true);
             }
         }
+    }
+
+    [Fact]
+    public void HtmlPages_AdminContainsDeploymentAndZeroTrustControls()
+    {
+        string html = HtmlPages.Admin();
+
+        Assert.Contains("id=\"deployment-mode\"", html, StringComparison.Ordinal);
+        Assert.Contains("id=\"proxy-provider\"", html, StringComparison.Ordinal);
+        Assert.Contains("id=\"trusted-proxies\"", html, StringComparison.Ordinal);
+        Assert.Contains("id=\"token-lifetime\"", html, StringComparison.Ordinal);
+        Assert.Contains("/api/admin/network-security/proxy-config", html, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ReverseProxyConfigGenerator_BlocksAdminAndUsesLoopbackBackend()
+    {
+        var config = new ServerConfig
+        {
+            Port = 5000,
+            NetworkSecurity = new NetworkSecurityConfig
+            {
+                DeploymentMode = DeploymentModes.ReverseProxy,
+                ReverseProxyProvider = ReverseProxyProviders.Caddy,
+                PublicHttpsBaseUrl = "https://files.example.com"
+            }
+        };
+
+        string generated = ReverseProxyConfigGenerator.Generate(config);
+
+        Assert.Contains("files.example.com", generated, StringComparison.Ordinal);
+        Assert.Contains("/api/admin", generated, StringComparison.Ordinal);
+        Assert.Contains("respond @admin 403", generated, StringComparison.Ordinal);
+        Assert.Contains("127.0.0.1:5000", generated, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ServerStore_InvalidPublicConfigurationDoesNotPartiallyReplaceLanConfiguration()
+    {
+        string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+        string? previousOverride = Environment.GetEnvironmentVariable("LANFILESERVER_CONFIG_DIR");
+        try
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", tempDirectory);
+            var store = new ServerStore(AppContext.BaseDirectory);
+
+            Assert.Throws<InvalidOperationException>(() => store.UpdateNetworkSecurity(new NetworkSecurityUpdateRequest
+            {
+                DeploymentMode = DeploymentModes.ReverseProxy,
+                PublicHttpsBaseUrl = ""
+            }));
+
+            Assert.Equal(DeploymentModes.Lan, store.Snapshot().NetworkSecurity.DeploymentMode);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", previousOverride);
+            if (Directory.Exists(tempDirectory))
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void ServerStore_ReverseProxyModeUsesLongPairingSecretAndPersistsSecurityBoundary()
+    {
+        string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+        string? previousOverride = Environment.GetEnvironmentVariable("LANFILESERVER_CONFIG_DIR");
+        try
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", tempDirectory);
+            var store = new ServerStore(AppContext.BaseDirectory);
+            store.UpdateNetworkSecurity(new NetworkSecurityUpdateRequest
+            {
+                DeploymentMode = DeploymentModes.ReverseProxy,
+                ReverseProxyProvider = ReverseProxyProviders.Nginx,
+                PublicHttpsBaseUrl = "https://files.example.com",
+                TrustedProxyAddresses = new List<string> { "127.0.0.1", "::1" }
+            });
+
+            PairTicket ticket = store.CreatePairTicket(TimeSpan.FromMinutes(2));
+            NetworkSecurityConfig security = new ServerStore(AppContext.BaseDirectory).Snapshot().NetworkSecurity;
+
+            Assert.Equal(DeploymentModes.ReverseProxy, security.DeploymentMode);
+            Assert.Equal(ReverseProxyProviders.Nginx, security.ReverseProxyProvider);
+            Assert.True(ticket.PairCode.Length >= 20);
+            Assert.False(ticket.PairCode.All(char.IsDigit));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", previousOverride);
+            if (Directory.Exists(tempDirectory))
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void ServerStore_RejectsExpiredClientToken()
+    {
+        string tempDirectory = Path.Combine(Path.GetTempPath(), "LanFileServer.Tests", Guid.NewGuid().ToString("N"));
+        string? previousOverride = Environment.GetEnvironmentVariable("LANFILESERVER_CONFIG_DIR");
+        try
+        {
+            Directory.CreateDirectory(tempDirectory);
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", tempDirectory);
+            const string token = "expired-client-token";
+            var config = new ServerConfig
+            {
+                ServerId = "server-test",
+                ServerName = "Test",
+                AdminToken = "admin-token",
+                Clients = new List<AuthorizedClient>
+                {
+                    new()
+                    {
+                        ClientId = "client-test",
+                        ClientName = "Expired",
+                        TokenHash = SecurityHelpers.Sha256(token),
+                        TokenExpiresAt = DateTime.UtcNow.AddMinutes(-1),
+                        Enabled = true
+                    }
+                }
+            };
+            File.WriteAllText(
+                Path.Combine(tempDirectory, "lanfileserver.config.json"),
+                JsonSerializer.Serialize(config));
+
+            var store = new ServerStore(AppContext.BaseDirectory);
+            var context = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+            context.Request.Headers.Authorization = $"Bearer {token}";
+
+            Assert.False(store.Authenticate(context.Request).IsAuthenticated);
+            string migratedJson = File.ReadAllText(Path.Combine(tempDirectory, "lanfileserver.config.json"));
+            Assert.DoesNotContain("admin-token", migratedJson, StringComparison.Ordinal);
+            Assert.False(File.Exists(Path.Combine(tempDirectory, "lanfileserver.config.json.bak")));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", previousOverride);
+            if (Directory.Exists(tempDirectory))
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void LocalSecretProtector_RoundTripsMachineProtectedValue()
+    {
+        string protectedValue = LocalSecretProtector.Protect("certificate-password");
+
+        Assert.NotEqual("certificate-password", protectedValue);
+        Assert.Equal("certificate-password", LocalSecretProtector.Unprotect(protectedValue));
+    }
+
+    [Fact]
+    public void DeploymentSecurity_AdminAccessRequiresLoopbackOrExplicitPrivateCidr()
+    {
+        var context = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        context.Connection.RemoteIpAddress = System.Net.IPAddress.Parse("192.168.10.25");
+        var localOnly = new NetworkSecurityConfig { AdminAccessMode = AdminAccessModes.LocalOnly };
+        var trusted = new NetworkSecurityConfig
+        {
+            AdminAccessMode = AdminAccessModes.TrustedNetworks,
+            TrustedAdminNetworks = new List<string> { "192.168.10.0/24" }
+        };
+
+        Assert.False(DeploymentSecurity.IsAdminRequestAllowed(context, localOnly));
+        Assert.True(DeploymentSecurity.IsAdminRequestAllowed(context, trusted));
+
+        context.Connection.RemoteIpAddress = System.Net.IPAddress.Loopback;
+        Assert.True(DeploymentSecurity.IsAdminRequestAllowed(context, localOnly));
     }
 
     private static ServerEvent Event(string type, string key, object? value)

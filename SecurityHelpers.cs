@@ -33,6 +33,20 @@ public static class SecurityHelpers
         return Convert.ToHexString(hash).ToLowerInvariant();
     }
 
+    /// <summary>使用固定时间比较两个 ASCII 安全值，避免凭据比较泄露时序信息。</summary>
+    public static bool FixedTimeEquals(string? left, string? right)
+    {
+        if (left == null || right == null)
+        {
+            return false;
+        }
+
+        byte[] leftBytes = Encoding.UTF8.GetBytes(left);
+        byte[] rightBytes = Encoding.UTF8.GetBytes(right);
+        return leftBytes.Length == rightBytes.Length &&
+            CryptographicOperations.FixedTimeEquals(leftBytes, rightBytes);
+    }
+
     /// <summary>Reads a bearer token from an HTTP Authorization header, returning an empty string when absent.</summary>
     public static string ExtractBearerToken(HttpRequest request)
     {

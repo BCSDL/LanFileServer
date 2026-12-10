@@ -74,7 +74,8 @@ public static class WindowsIntegration
         }
 
         RunSc("description", AppPaths.ServiceName, "局域网多设备安全文件访问后端服务");
-        RegisterFirewallRules(exe, store.Port, store.IsHttpEnabled, store.HttpsPort, store.IsHttpsEnabled);
+        NetworkSecurityConfig security = store.Snapshot().NetworkSecurity;
+        RegisterFirewallRules(exe, store.Port, store.IsHttpEnabled, store.HttpsPort, store.IsHttpsEnabled, security.DeploymentMode);
         RegisterContextMenu(exe);
         RegisterUrlProtocol(exe);
         RunSc("start", AppPaths.ServiceName);
@@ -167,10 +168,16 @@ public static class WindowsIntegration
         }
     }
 
-    private static void RegisterFirewallRules(string exe, int httpPort, bool httpEnabled, int httpsPort, bool httpsEnabled)
+    private static void RegisterFirewallRules(
+        string exe,
+        int httpPort,
+        bool httpEnabled,
+        int httpsPort,
+        bool httpsEnabled,
+        string deploymentMode)
     {
         UnregisterFirewallRules();
-        if (httpEnabled)
+        if (deploymentMode == DeploymentModes.Lan && httpEnabled)
         {
             RunNetsh(
                 "advfirewall",
@@ -188,7 +195,7 @@ public static class WindowsIntegration
                 "remoteip=localsubnet");
         }
 
-        if (httpsEnabled)
+        if (deploymentMode == DeploymentModes.Lan && httpsEnabled)
         {
             RunNetsh(
                 "advfirewall",
@@ -204,6 +211,24 @@ public static class WindowsIntegration
                 "protocol=TCP",
                 $"localport={httpsPort}",
                 "remoteip=localsubnet");
+        }
+
+        if (deploymentMode == DeploymentModes.PublicDirect && httpsEnabled)
+        {
+            RunNetsh(
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                $"name={FirewallHttpsRuleName}",
+                "dir=in",
+                "action=allow",
+                $"program={exe}",
+                "enable=yes",
+                "profile=any",
+                "protocol=TCP",
+                $"localport={httpsPort}",
+                "remoteip=any");
         }
 
         RunNetsh(

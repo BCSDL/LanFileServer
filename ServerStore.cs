@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Net;
 
 namespace LanFileServer;
 
@@ -40,6 +41,62 @@ public sealed class ServerStore
         }
     }
 
+    // 广播和目录监听每隔几秒运行一次，避免为此复制所有日志和客户端记录。
+    internal ServerConfig DeviceSnapshot()
+    {
+        lock (_sync)
+        {
+            return new ServerConfig
+            {
+                Version = _config.Version,
+                ServerId = _config.ServerId,
+                ServerName = _config.ServerName,
+                Port = _config.Port,
+                NetworkSecurity = NetworkSecuritySnapshot()
+            };
+        }
+    }
+
+    internal SharedRoot[] RootSnapshot()
+    {
+        lock (_sync)
+        {
+            return _config.SharedRoots.Select(root => new SharedRoot
+            {
+                Id = root.Id,
+                PhysicalPath = root.PhysicalPath,
+                Permission = root.Permission,
+                Name = root.Name,
+                CreatedAt = root.CreatedAt
+            }).ToArray();
+        }
+    }
+
+    internal HttpsCertificateInfo? ListenerCertificate { get; set; }
+
+    /// <summary>返回仅包含网络安全设置的深拷贝，供逐请求安全中间件低成本读取。</summary>
+    public NetworkSecurityConfig NetworkSecuritySnapshot()
+    {
+        lock (_sync)
+        {
+            return JsonSerializer.Deserialize<NetworkSecurityConfig>(
+                JsonSerializer.Serialize(_config.NetworkSecurity, _jsonOptions),
+                _jsonOptions) ?? new NetworkSecurityConfig();
+        }
+    }
+
+    /// <summary>返回当前是否启用请求限流，不复制完整配置。</summary>
+    public bool IsRateLimitingEnabled
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _config.NetworkSecurity.EnableRateLimiting;
+            }
+        }
+    }
+
     /// <summary>The admin bearer token used by the local management UI.</summary>
     public string AdminToken
     {
@@ -47,7 +104,7 @@ public sealed class ServerStore
         {
             lock (_sync)
             {
-                return _config.AdminToken;
+                return LocalSecretProtector.Unprotect(_config.ProtectedAdminToken) ?? "";
             }
         }
     }
@@ -113,7 +170,7 @@ public sealed class ServerStore
 
         lock (_sync)
         {
-            if (string.Equals(token, _config.AdminToken, StringComparison.Ordinal))
+            if (SecurityHelpers.FixedTimeEquals(SecurityHelpers.Sha256(token), _config.AdminTokenHash))
             {
                 return new AuthContext
                 {
@@ -127,7 +184,9 @@ public sealed class ServerStore
 
             string tokenHash = SecurityHelpers.Sha256(token);
             var client = _config.Clients.FirstOrDefault(x =>
-                x.Enabled && string.Equals(x.TokenHash, tokenHash, StringComparison.OrdinalIgnoreCase));
+                x.Enabled &&
+                x.TokenExpiresAt > DateTime.UtcNow &&
+                SecurityHelpers.FixedTimeEquals(x.TokenHash, tokenHash));
 
             if (client == null)
             {
@@ -192,7 +251,12 @@ public sealed class ServerStore
     {
         lock (_sync)
         {
-            var settings = _config.NetworkSecurity;
+            var settings = JsonSerializer.Deserialize<NetworkSecurityConfig>(
+                JsonSerializer.Serialize(_config.NetworkSecurity, _jsonOptions),
+                _jsonOptions) ?? new NetworkSecurityConfig();
+            string nextDeploymentMode = string.IsNullOrWhiteSpace(request.DeploymentMode)
+                ? settings.DeploymentMode
+                : DeploymentModes.Normalize(request.DeploymentMode);
             bool nextEnableHttp = request.EnableHttp ?? settings.EnableHttp;
             string nextHttpsMode = string.IsNullOrWhiteSpace(request.HttpsMode)
                 ? settings.HttpsMode
@@ -205,6 +269,16 @@ public sealed class ServerStore
             if (!nextEnableHttp && !nextEnableHttps)
             {
                 throw new InvalidOperationException("HTTP 和 HTTPS 至少需要启用一个");
+            }
+
+            if (!string.IsNullOrWhiteSpace(request.DeploymentMode))
+            {
+                settings.DeploymentMode = nextDeploymentMode;
+            }
+
+            if (!string.IsNullOrWhiteSpace(request.ReverseProxyProvider))
+            {
+                settings.ReverseProxyProvider = ReverseProxyProviders.Normalize(request.ReverseProxyProvider);
             }
 
             if (request.EnableHttp.HasValue)
@@ -234,7 +308,10 @@ public sealed class ServerStore
 
             if (request.PfxPassword != null)
             {
-                settings.PfxPassword = request.PfxPassword;
+                settings.ProtectedPfxPassword = string.IsNullOrEmpty(request.PfxPassword)
+                    ? null
+                    : LocalSecretProtector.Protect(request.PfxPassword);
+                settings.PfxPassword = null;
             }
 
             if (request.PublicHttpsBaseUrl != null)
@@ -245,6 +322,55 @@ public sealed class ServerStore
             if (request.PublicHttpBaseUrl != null)
             {
                 settings.PublicHttpBaseUrl = NormalizeOptionalUrl(request.PublicHttpBaseUrl);
+            }
+
+            if (!string.IsNullOrWhiteSpace(request.AdminAccessMode))
+            {
+                settings.AdminAccessMode = AdminAccessModes.Normalize(request.AdminAccessMode);
+            }
+
+            if (request.TrustedAdminNetworks != null)
+            {
+                settings.TrustedAdminNetworks = NormalizeStringList(request.TrustedAdminNetworks);
+            }
+
+            if (request.TrustedProxyAddresses != null)
+            {
+                settings.TrustedProxyAddresses = NormalizeStringList(request.TrustedProxyAddresses);
+            }
+
+            if (request.AllowedHosts != null)
+            {
+                settings.AllowedHosts = NormalizeStringList(request.AllowedHosts)
+                    .Select(value => value.Trim().TrimEnd('.'))
+                    .ToList();
+            }
+
+            if (request.AllowedCorsOrigins != null)
+            {
+                settings.AllowedCorsOrigins = NormalizeStringList(request.AllowedCorsOrigins)
+                    .Select(NormalizeRequiredHttpsOrigin)
+                    .ToList();
+            }
+
+            if (request.RequireHttpsForRemote.HasValue)
+            {
+                settings.RequireHttpsForRemote = request.RequireHttpsForRemote.Value;
+            }
+
+            if (request.EnableRateLimiting.HasValue)
+            {
+                settings.EnableRateLimiting = request.EnableRateLimiting.Value;
+            }
+
+            if (request.ClientTokenLifetimeDays.HasValue)
+            {
+                settings.ClientTokenLifetimeDays = Math.Clamp(request.ClientTokenLifetimeDays.Value, 1, 3650);
+            }
+
+            if (request.MaxUploadBytes.HasValue)
+            {
+                settings.MaxUploadBytes = Math.Clamp(request.MaxUploadBytes.Value, 1024 * 1024, 1024L * 1024 * 1024 * 1024);
             }
 
             if (request.Endpoints != null)
@@ -261,6 +387,10 @@ public sealed class ServerStore
                     .ToList();
             }
 
+            NormalizeNetworkSecurity(settings);
+            ValidateNetworkSecurity(settings);
+
+            _config.NetworkSecurity = settings;
             SaveLocked();
             return settings;
         }
@@ -399,7 +529,9 @@ public sealed class ServerStore
         var ticket = new PairTicket
         {
             TicketId = SecurityHelpers.NewId("pair", 6),
-            PairCode = SecurityHelpers.NewPairCode(),
+            PairCode = _config.NetworkSecurity.DeploymentMode == DeploymentModes.Lan
+                ? SecurityHelpers.NewPairCode()
+                : SecurityHelpers.NewToken(18),
             CreatedAt = DateTime.UtcNow,
             ExpiresAt = DateTime.UtcNow.Add(ttl)
         };
@@ -453,7 +585,7 @@ public sealed class ServerStore
 
             var pending = new PendingPairRequest
             {
-                RequestId = SecurityHelpers.NewId("request", 7),
+                RequestId = SecurityHelpers.NewId("request", 12),
                 TicketId = ticket.TicketId,
                 PairCode = pairCode,
                 ClientId = clientId,
@@ -525,7 +657,9 @@ public sealed class ServerStore
                     TokenHash = SecurityHelpers.Sha256(token),
                     Enabled = true,
                     CreatedAt = DateTime.UtcNow,
-                    LastSeenAt = DateTime.UtcNow
+                    LastSeenAt = DateTime.UtcNow,
+                    TokenRotatedAt = DateTime.UtcNow,
+                    TokenExpiresAt = DateTime.UtcNow.AddDays(_config.NetworkSecurity.ClientTokenLifetimeDays)
                 });
             }
             else
@@ -535,10 +669,14 @@ public sealed class ServerStore
                 existing.TokenHash = SecurityHelpers.Sha256(token);
                 existing.Enabled = true;
                 existing.LastSeenAt = DateTime.UtcNow;
+                existing.TokenRotatedAt = DateTime.UtcNow;
+                existing.TokenExpiresAt = DateTime.UtcNow.AddDays(_config.NetworkSecurity.ClientTokenLifetimeDays);
             }
 
             pending.Permission = normalizedPermission;
             pending.IssuedToken = token;
+            pending.TokenDeliveryExpiresAt = DateTime.UtcNow.AddMinutes(5);
+            pending.ClientTokenExpiresAt = DateTime.UtcNow.AddDays(_config.NetworkSecurity.ClientTokenLifetimeDays);
             pending.Status = PairStatuses.Approved;
             CompletePairTicketLocked(pending.TicketId);
             SaveLocked();
@@ -617,6 +755,11 @@ public sealed class ServerStore
                     .GroupBy(permission => permission.RootId, StringComparer.OrdinalIgnoreCase)
                     .Select(group => group.Last())
                     .ToList();
+            }
+
+            if (request.ExtendTokenLifetime == true)
+            {
+                client.TokenExpiresAt = DateTime.UtcNow.AddDays(_config.NetworkSecurity.ClientTokenLifetimeDays);
             }
 
             SaveLocked();
@@ -829,7 +972,7 @@ public sealed class ServerStore
                 return null;
             }
 
-            if (!string.Equals(share.Key, key ?? "", StringComparison.Ordinal))
+            if (!SecurityHelpers.FixedTimeEquals(share.Key, key ?? ""))
             {
                 return null;
             }
@@ -915,8 +1058,18 @@ public sealed class ServerStore
             var config = JsonSerializer.Deserialize<ServerConfig>(json, _jsonOptions);
             if (config != null)
             {
+                bool containsLegacySecrets = !string.IsNullOrWhiteSpace(config.AdminToken) ||
+                    !string.IsNullOrEmpty(config.NetworkSecurity?.PfxPassword);
                 EnsureConfig(config);
-                WriteConfigFile(config);
+                // 桌面管理器和右键菜单也会打开配置。纯读取不能覆盖服务刚更新的状态或备份。
+                if (containsLegacySecrets || !string.Equals(json, JsonSerializer.Serialize(config, _jsonOptions), StringComparison.Ordinal))
+                {
+                    WriteConfigFile(config, createBackup: !containsLegacySecrets);
+                }
+                if (containsLegacySecrets)
+                {
+                    File.Delete(ConfigPath + ".bak");
+                }
                 return config;
             }
         }
@@ -947,9 +1100,20 @@ public sealed class ServerStore
             config.ServerName = Environment.MachineName;
         }
 
-        if (string.IsNullOrWhiteSpace(config.AdminToken))
+        if (string.IsNullOrWhiteSpace(config.ProtectedAdminToken))
         {
-            config.AdminToken = SecurityHelpers.NewToken();
+            string adminToken = string.IsNullOrWhiteSpace(config.AdminToken)
+                ? SecurityHelpers.NewToken()
+                : config.AdminToken;
+            config.ProtectedAdminToken = LocalSecretProtector.Protect(adminToken);
+            config.AdminTokenHash = SecurityHelpers.Sha256(adminToken);
+            config.AdminToken = "";
+        }
+        else if (string.IsNullOrWhiteSpace(config.AdminTokenHash))
+        {
+            string adminToken = LocalSecretProtector.Unprotect(config.ProtectedAdminToken) ??
+                throw new InvalidOperationException("无法读取本机管理员密钥");
+            config.AdminTokenHash = SecurityHelpers.Sha256(adminToken);
         }
 
         if (config.Port <= 0)
@@ -958,16 +1122,7 @@ public sealed class ServerStore
         }
 
         config.NetworkSecurity ??= new NetworkSecurityConfig();
-        config.NetworkSecurity.HttpsPort = NormalizePort(config.NetworkSecurity.HttpsPort, AppPaths.DefaultHttpsPort);
-        config.NetworkSecurity.HttpsMode = HttpsModes.Normalize(config.NetworkSecurity.HttpsMode);
-        if (string.Equals(config.NetworkSecurity.HttpsMode, HttpsModes.Disabled, StringComparison.OrdinalIgnoreCase))
-        {
-            config.NetworkSecurity.EnableHttps = false;
-        }
-
-        config.NetworkSecurity.PublicHttpsBaseUrl = NormalizeOptionalUrl(config.NetworkSecurity.PublicHttpsBaseUrl);
-        config.NetworkSecurity.PublicHttpBaseUrl = NormalizeOptionalUrl(config.NetworkSecurity.PublicHttpBaseUrl);
-        config.NetworkSecurity.Endpoints ??= new List<NetworkEndpointMapping>();
+        NormalizeNetworkSecurity(config.NetworkSecurity);
 
         config.SharedRoots ??= new List<SharedRoot>();
         config.Clients ??= new List<AuthorizedClient>();
@@ -981,6 +1136,14 @@ public sealed class ServerStore
         foreach (var client in config.Clients)
         {
             client.RootPermissions ??= new List<ClientRootPermission>();
+            if (client.TokenRotatedAt == default)
+            {
+                client.TokenRotatedAt = client.CreatedAt == default ? DateTime.UtcNow : client.CreatedAt;
+            }
+            if (client.TokenExpiresAt == default)
+            {
+                client.TokenExpiresAt = DateTime.UtcNow.AddDays(config.NetworkSecurity.ClientTokenLifetimeDays);
+            }
         }
 
         NormalizeSharedRoots(config);
@@ -1091,6 +1254,12 @@ public sealed class ServerStore
             }
 
             _pairTickets.RemoveAll(x => x.ExpiresAt <= now);
+            foreach (PendingPairRequest request in _pairRequests.Where(request =>
+                request.TokenDeliveryExpiresAt.HasValue && request.TokenDeliveryExpiresAt <= now))
+            {
+                request.IssuedToken = null;
+                request.TokenDeliveryExpiresAt = null;
+            }
         }
     }
 
@@ -1099,10 +1268,14 @@ public sealed class ServerStore
         WriteConfigFile(_config);
     }
 
-    private void WriteConfigFile(ServerConfig config)
+    private void WriteConfigFile(ServerConfig config, bool createBackup = true)
     {
         string tempPath = ConfigPath + ".tmp";
         File.WriteAllText(tempPath, JsonSerializer.Serialize(config, _jsonOptions));
+        if (createBackup && File.Exists(ConfigPath))
+        {
+            File.Copy(ConfigPath, ConfigPath + ".bak", overwrite: true);
+        }
         File.Move(tempPath, ConfigPath, overwrite: true);
     }
 
@@ -1114,6 +1287,154 @@ public sealed class ServerStore
     private static string? NormalizeOptionalUrl(string? value)
     {
         return string.IsNullOrWhiteSpace(value) ? null : value.Trim().TrimEnd('/');
+    }
+
+    private static void NormalizeNetworkSecurity(NetworkSecurityConfig security)
+    {
+        security.DeploymentMode = DeploymentModes.Normalize(security.DeploymentMode);
+        security.ReverseProxyProvider = ReverseProxyProviders.Normalize(security.ReverseProxyProvider);
+        security.AdminAccessMode = AdminAccessModes.Normalize(security.AdminAccessMode);
+        security.HttpsPort = NormalizePort(security.HttpsPort, AppPaths.DefaultHttpsPort);
+        security.HttpsMode = HttpsModes.Normalize(security.HttpsMode);
+        if (string.Equals(security.HttpsMode, HttpsModes.Disabled, StringComparison.OrdinalIgnoreCase))
+        {
+            security.EnableHttps = false;
+        }
+
+        security.PublicHttpsBaseUrl = NormalizeOptionalUrl(security.PublicHttpsBaseUrl);
+        security.PublicHttpBaseUrl = NormalizeOptionalUrl(security.PublicHttpBaseUrl);
+        if (!string.IsNullOrEmpty(security.PfxPassword))
+        {
+            security.ProtectedPfxPassword = LocalSecretProtector.Protect(security.PfxPassword);
+            security.PfxPassword = null;
+        }
+        security.TrustedAdminNetworks = NormalizeStringList(security.TrustedAdminNetworks);
+        security.TrustedProxyAddresses = NormalizeStringList(security.TrustedProxyAddresses);
+        if (security.TrustedProxyAddresses.Count == 0)
+        {
+            security.TrustedProxyAddresses.AddRange(new[] { "127.0.0.1", "::1" });
+        }
+        security.AllowedHosts = NormalizeStringList(security.AllowedHosts);
+        security.AllowedCorsOrigins = NormalizeStringList(security.AllowedCorsOrigins);
+        security.ClientTokenLifetimeDays = Math.Clamp(security.ClientTokenLifetimeDays, 1, 3650);
+        security.MaxUploadBytes = Math.Clamp(security.MaxUploadBytes, 1024 * 1024, 1024L * 1024 * 1024 * 1024);
+        security.Endpoints ??= new List<NetworkEndpointMapping>();
+    }
+
+    private static void ValidateNetworkSecurity(NetworkSecurityConfig security)
+    {
+        if (security.DeploymentMode == DeploymentModes.Lan)
+        {
+            return;
+        }
+
+        if (!Uri.TryCreate(security.PublicHttpsBaseUrl, UriKind.Absolute, out Uri? publicUri) ||
+            !string.Equals(publicUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+            publicUri.AbsolutePath != "/" ||
+            !string.IsNullOrEmpty(publicUri.Query) ||
+            !string.IsNullOrEmpty(publicUri.Fragment))
+        {
+            throw new InvalidOperationException("公网模式必须填写不含查询参数的 HTTPS 公网基础地址");
+        }
+
+        if (!security.RequireHttpsForRemote)
+        {
+            throw new InvalidOperationException("公网模式不能关闭远程 HTTPS 强制要求");
+        }
+        if (!string.IsNullOrWhiteSpace(security.PublicHttpBaseUrl))
+        {
+            throw new InvalidOperationException("公网模式不允许发布明文 HTTP 地址");
+        }
+
+        foreach (string network in security.TrustedAdminNetworks)
+        {
+            if (!IpNetwork.IsPrivateNetwork(network))
+            {
+                throw new InvalidOperationException($"管理员网段必须是有效的私有 CIDR：{network}");
+            }
+        }
+
+        foreach (NetworkEndpointMapping endpoint in security.Endpoints)
+        {
+            if (endpoint.Purpose.Equals("admin", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("管理员控制面不能配置为公网端点");
+            }
+            if (!Uri.TryCreate(endpoint.BaseUrl, UriKind.Absolute, out Uri? endpointUri) ||
+                endpointUri.Scheme != Uri.UriSchemeHttps || endpointUri.AbsolutePath != "/")
+            {
+                throw new InvalidOperationException($"公网端点必须使用根路径 HTTPS 地址：{endpoint.BaseUrl}");
+            }
+        }
+
+        if (security.DeploymentMode == DeploymentModes.PublicDirect)
+        {
+            if (!security.EnableHttps || security.HttpsMode != HttpsModes.Pfx)
+            {
+                throw new InvalidOperationException("公网直连必须启用 PFX 正式证书 HTTPS");
+            }
+            if (string.IsNullOrWhiteSpace(security.PfxPath) || !File.Exists(security.PfxPath))
+            {
+                throw new InvalidOperationException("公网直连使用的 PFX 证书文件不存在");
+            }
+            if (publicUri.Port != security.HttpsPort)
+            {
+                throw new InvalidOperationException($"公网地址端口 {publicUri.Port} 必须与本机 HTTPS 端口 {security.HttpsPort} 一致");
+            }
+            CertificateHelpers.ValidatePublicPfx(
+                security.PfxPath,
+                LocalSecretProtector.Unprotect(security.ProtectedPfxPassword),
+                publicUri.Host);
+        }
+
+        if (security.DeploymentMode == DeploymentModes.ReverseProxy)
+        {
+            if (!security.EnableHttp)
+            {
+                throw new InvalidOperationException("反向代理模式必须启用本机回环 HTTP 后端");
+            }
+            if (security.TrustedProxyAddresses.Count == 0)
+            {
+                throw new InvalidOperationException("反向代理模式至少需要一个可信代理 IP");
+            }
+            if (security.TrustedProxyAddresses.Any(address =>
+                !IPAddress.TryParse(address, out IPAddress? parsed) || !IPAddress.IsLoopback(parsed)))
+            {
+                throw new InvalidOperationException("本机反向代理模式只允许信任 127.0.0.1 或 ::1");
+            }
+            if (security.AdminAccessMode != AdminAccessModes.LocalOnly)
+            {
+                throw new InvalidOperationException("反向代理模式的管理页面必须保持仅本机访问");
+            }
+        }
+
+        if (security.AdminAccessMode == AdminAccessModes.TrustedNetworks && security.TrustedAdminNetworks.Count == 0)
+        {
+            throw new InvalidOperationException("受信任网络管理模式至少需要一个 CIDR 网段");
+        }
+    }
+
+    private static List<string> NormalizeStringList(IEnumerable<string>? values)
+    {
+        return (values ?? Array.Empty<string>())
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .Select(value => value.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(100)
+            .ToList();
+    }
+
+    private static string NormalizeRequiredHttpsOrigin(string value)
+    {
+        if (!Uri.TryCreate(value, UriKind.Absolute, out Uri? uri) ||
+            uri.Scheme != Uri.UriSchemeHttps ||
+            uri.AbsolutePath != "/" ||
+            !string.IsNullOrEmpty(uri.Query) ||
+            !string.IsNullOrEmpty(uri.Fragment))
+        {
+            throw new InvalidOperationException($"跨域来源必须是 HTTPS Origin：{value}");
+        }
+        return uri.GetLeftPart(UriPartial.Authority);
     }
 
     private static bool SamePhysicalPath(string? left, string? right)

@@ -15,24 +15,33 @@ public static class LanFileServerStartup
         builder.Services.AddSingleton<ServerEventHub>();
         builder.Services.AddHostedService<DiscoveryBroadcastService>();
         builder.Services.AddHostedService<SharedRootWatcherService>();
-        builder.Services.AddCors(cors =>
-        {
-            cors.AddPolicy(LanFileServerEndpoints.CorsPolicyName, policy =>
-                policy.AllowAnyOrigin().AllowAnyMethod().AllowAnyHeader());
-        });
+        builder.Services.AddDeploymentSecurity(store);
+        builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(options =>
+            options.MultipartBodyLengthLimit = store.NetworkSecuritySnapshot().MaxUploadBytes);
 
         builder.WebHost.ConfigureKestrel(kestrel =>
         {
-            if (store.IsHttpEnabled)
+            NetworkSecurityConfig security = store.NetworkSecuritySnapshot();
+            kestrel.Limits.MaxRequestBodySize = security.MaxUploadBytes;
+            kestrel.Limits.RequestHeadersTimeout = TimeSpan.FromSeconds(15);
+            kestrel.Limits.KeepAliveTimeout = TimeSpan.FromMinutes(2);
+
+            if (security.DeploymentMode != DeploymentModes.Lan)
+            {
+                // 公网模式始终保留仅回环可达的管理/代理后端，绝不为该端口创建公网规则。
+                kestrel.ListenLocalhost(store.Port);
+            }
+            else if (store.IsHttpEnabled)
             {
                 kestrel.ListenAnyIP(store.Port);
             }
 
-            if (store.IsHttpsEnabled)
+            if (store.IsHttpsEnabled && security.DeploymentMode != DeploymentModes.ReverseProxy)
             {
                 var certificate = CertificateHelpers.LoadHttpsCertificate(store);
                 if (certificate != null)
                 {
+                    store.ListenerCertificate = CertificateHelpers.FromCertificate(certificate);
                     kestrel.ListenAnyIP(store.HttpsPort, options => options.UseHttps(certificate));
                 }
             }
@@ -47,9 +56,10 @@ public static class LanFileServerStartup
     public static WebApplication LogStartupInfo(this WebApplication app, ServerStore store)
     {
         Console.WriteLine($"[LanFileServer] 配置文件: {store.ConfigPath}");
-        Console.WriteLine($"[LanFileServer] 管理密钥: {store.AdminToken}");
-        Console.WriteLine($"[LanFileServer] 管理页面: http://{NetworkHelpers.GetLocalIPv4()}:{store.Port}/admin");
-        if (store.IsHttpsEnabled)
+        Console.WriteLine("[LanFileServer] 管理页面仅按配置的管理网络边界开放");
+        Console.WriteLine($"[LanFileServer] 本机管理页面: http://127.0.0.1:{store.Port}/admin");
+        if (store.IsHttpsEnabled &&
+            store.Snapshot().NetworkSecurity.DeploymentMode != DeploymentModes.ReverseProxy)
         {
             var certificate = CertificateHelpers.GetHttpsCertificateInfo(store);
             Console.WriteLine($"[LanFileServer] App HTTPS: https://{NetworkHelpers.GetLocalIPv4()}:{store.HttpsPort}");

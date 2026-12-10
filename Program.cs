@@ -21,6 +21,9 @@ builder.ConfigureLanFileServer(store);
 
 var app = builder.Build();
 
+app.UseForwardedHeaders();
+app.UseRouting();
+app.UseDeploymentSecurity(store);
 app.UseCors(LanFileServerEndpoints.CorsPolicyName);
 app.LogStartupInfo(store);
 app.MapLanFileServerEndpoints();

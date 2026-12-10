@@ -50,8 +50,14 @@ public sealed class ServerConfig
     /// <summary>Human-readable server/device name shown in discovery and pairing.</summary>
     public string ServerName { get; set; } = "";
 
-    /// <summary>Bearer token required for local administrator APIs.</summary>
+    /// <summary>旧版明文管理员 token，仅用于自动迁移，写盘前会被清空。</summary>
     public string AdminToken { get; set; } = "";
+
+    /// <summary>管理员 token 的 SHA-256 hash，用于固定时间认证。</summary>
+    public string AdminTokenHash { get; set; } = "";
+
+    /// <summary>由 Windows DPAPI 保护的管理员 token，供本机桌面管理器取回。</summary>
+    public string ProtectedAdminToken { get; set; } = "";
 
     /// <summary>HTTP port used by the local backend.</summary>
     public int Port { get; set; } = 5000;
@@ -75,6 +81,12 @@ public sealed class ServerConfig
 /// <summary>Network and certificate settings for HTTP, self-signed HTTPS, and future domain certificates.</summary>
 public sealed class NetworkSecurityConfig
 {
+    /// <summary>部署模式：局域网、公网直连或反向代理。</summary>
+    public string DeploymentMode { get; set; } = DeploymentModes.Lan;
+
+    /// <summary>反向代理类型，仅在 reverseproxy 模式使用。</summary>
+    public string ReverseProxyProvider { get; set; } = ReverseProxyProviders.Caddy;
+
     /// <summary>Whether the plain HTTP listener is enabled for admin pages and temporary share QR codes.</summary>
     public bool EnableHttp { get; set; } = true;
 
@@ -93,14 +105,100 @@ public sealed class NetworkSecurityConfig
     /// <summary>PFX password used when HttpsMode is pfx. Prefer filling this through a local secret store later.</summary>
     public string? PfxPassword { get; set; }
 
+    /// <summary>由 Windows DPAPI 保护的 PFX 密码；不得通过管理 API 返回。</summary>
+    public string? ProtectedPfxPassword { get; set; }
+
     /// <summary>Public HTTPS base URL, such as https://files.example.com, reserved for formal deployments.</summary>
     public string? PublicHttpsBaseUrl { get; set; }
 
     /// <summary>Public HTTP base URL, reserved for reverse proxy or intranet DNS deployments.</summary>
     public string? PublicHttpBaseUrl { get; set; }
 
+    /// <summary>管理员页面访问范围：仅本机或受信任私有网络。</summary>
+    public string AdminAccessMode { get; set; } = AdminAccessModes.LocalOnly;
+
+    /// <summary>允许访问管理面的私有 CIDR，仅在 trustednetworks 模式使用。</summary>
+    public List<string> TrustedAdminNetworks { get; set; } = new();
+
+    /// <summary>允许发送转发头的代理 IP。默认仅信任本机代理。</summary>
+    public List<string> TrustedProxyAddresses { get; set; } = new() { "127.0.0.1", "::1" };
+
+    /// <summary>公网模式下额外允许的 HTTP Host 名称。</summary>
+    public List<string> AllowedHosts { get; set; } = new();
+
+    /// <summary>确有跨域前端时允许的 HTTPS Origin；原生 App 不需要配置。</summary>
+    public List<string> AllowedCorsOrigins { get; set; } = new();
+
+    /// <summary>是否要求所有非本机公网请求使用 HTTPS。</summary>
+    public bool RequireHttpsForRemote { get; set; } = true;
+
+    /// <summary>是否启用分接口请求限流。</summary>
+    public bool EnableRateLimiting { get; set; } = true;
+
+    /// <summary>新配对客户端凭据的有效天数。</summary>
+    public int ClientTokenLifetimeDays { get; set; } = 180;
+
+    /// <summary>单次上传请求允许的最大字节数。</summary>
+    public long MaxUploadBytes { get; set; } = 10L * 1024 * 1024 * 1024;
+
     /// <summary>Future endpoint mappings for sites that expose different API groups under different domains.</summary>
     public List<NetworkEndpointMapping> Endpoints { get; set; } = new();
+}
+
+/// <summary>服务支持的部署边界。</summary>
+public static class DeploymentModes
+{
+    /// <summary>仅在局域网内提供发现和访问。</summary>
+    public const string Lan = "lan";
+    /// <summary>Kestrel 使用正式 PFX 证书直接监听公网 HTTPS。</summary>
+    public const string PublicDirect = "publicdirect";
+    /// <summary>公网 HTTPS 由本机反向代理终止，应用只监听回环地址。</summary>
+    public const string ReverseProxy = "reverseproxy";
+
+    /// <summary>规范化部署模式，未知值回退到局域网。</summary>
+    public static string Normalize(string? mode) => mode?.Trim().ToLowerInvariant() switch
+    {
+        PublicDirect => PublicDirect,
+        ReverseProxy => ReverseProxy,
+        _ => Lan
+    };
+}
+
+/// <summary>可生成配置模板的反向代理类型。</summary>
+public static class ReverseProxyProviders
+{
+    /// <summary>Caddy 自动 HTTPS 代理。</summary>
+    public const string Caddy = "caddy";
+    /// <summary>Windows IIS 与 ARR 代理。</summary>
+    public const string Iis = "iis";
+    /// <summary>Nginx 代理。</summary>
+    public const string Nginx = "nginx";
+    /// <summary>由管理员自行维护的其他代理。</summary>
+    public const string Custom = "custom";
+
+    /// <summary>规范化代理类型，未知值回退到 Caddy。</summary>
+    public static string Normalize(string? provider) => provider?.Trim().ToLowerInvariant() switch
+    {
+        Iis => Iis,
+        Nginx => Nginx,
+        Custom => Custom,
+        _ => Caddy
+    };
+}
+
+/// <summary>管理员控制面的可访问范围。</summary>
+public static class AdminAccessModes
+{
+    /// <summary>只允许操作系统本机访问管理控制面。</summary>
+    public const string LocalOnly = "localonly";
+    /// <summary>允许本机和管理员明确填写的私有 CIDR。</summary>
+    public const string TrustedNetworks = "trustednetworks";
+
+    /// <summary>规范化管理面访问模式，未知值回退到仅本机。</summary>
+    public static string Normalize(string? mode) =>
+        string.Equals(mode?.Trim(), TrustedNetworks, StringComparison.OrdinalIgnoreCase)
+            ? TrustedNetworks
+            : LocalOnly;
 }
 
 /// <summary>Supported HTTPS certificate modes.</summary>
@@ -191,6 +289,12 @@ public sealed class AuthorizedClient
 
     /// <summary>UTC time when the client last authenticated successfully.</summary>
     public DateTime? LastSeenAt { get; set; }
+
+    /// <summary>当前 bearer token 的到期时间；到期后必须重新配对或由管理员延期。</summary>
+    public DateTime TokenExpiresAt { get; set; } = DateTime.UtcNow.AddDays(180);
+
+    /// <summary>当前 token 最后签发或轮换的时间。</summary>
+    public DateTime TokenRotatedAt { get; set; } = DateTime.UtcNow;
 }
 
 /// <summary>一个客户端对一个共享目录的独立授权。</summary>
@@ -260,6 +364,12 @@ public sealed class PendingPairRequest
 
     /// <summary>Plain token issued only in the approval response.</summary>
     public string? IssuedToken { get; set; }
+
+    /// <summary>批准后明文 token 最晚可领取到此时间，之后仅保留 hash。</summary>
+    public DateTime? TokenDeliveryExpiresAt { get; set; }
+
+    /// <summary>签发给客户端的长期 token 到期时间。</summary>
+    public DateTime? ClientTokenExpiresAt { get; set; }
 }
 
 /// <summary>String constants for the lifecycle of a pairing request.</summary>
@@ -416,6 +526,12 @@ public sealed class DeviceUpdateRequest
 /// <summary>Request body for changing HTTP/HTTPS ports and certificate settings.</summary>
 public sealed class NetworkSecurityUpdateRequest
 {
+    /// <summary>新的部署模式。</summary>
+    public string? DeploymentMode { get; set; }
+
+    /// <summary>新的反向代理类型。</summary>
+    public string? ReverseProxyProvider { get; set; }
+
     /// <summary>Whether to keep HTTP enabled for admin pages and temporary shares.</summary>
     public bool? EnableHttp { get; set; }
 
@@ -439,6 +555,33 @@ public sealed class NetworkSecurityUpdateRequest
 
     /// <summary>Public HTTP base URL reserved for domain or reverse-proxy deployments.</summary>
     public string? PublicHttpBaseUrl { get; set; }
+
+    /// <summary>新的管理面访问范围。</summary>
+    public string? AdminAccessMode { get; set; }
+
+    /// <summary>替换管理员私有 CIDR 白名单。</summary>
+    public List<string>? TrustedAdminNetworks { get; set; }
+
+    /// <summary>替换可信代理 IP 白名单。</summary>
+    public List<string>? TrustedProxyAddresses { get; set; }
+
+    /// <summary>替换额外允许的 Host。</summary>
+    public List<string>? AllowedHosts { get; set; }
+
+    /// <summary>替换允许的跨域 HTTPS Origin。</summary>
+    public List<string>? AllowedCorsOrigins { get; set; }
+
+    /// <summary>是否强制远程请求使用 HTTPS。</summary>
+    public bool? RequireHttpsForRemote { get; set; }
+
+    /// <summary>是否启用请求限流。</summary>
+    public bool? EnableRateLimiting { get; set; }
+
+    /// <summary>新配对客户端 token 的有效天数。</summary>
+    public int? ClientTokenLifetimeDays { get; set; }
+
+    /// <summary>单次上传请求的最大字节数。</summary>
+    public long? MaxUploadBytes { get; set; }
 
     /// <summary>Optional replacement endpoint mappings.</summary>
     public List<NetworkEndpointMapping>? Endpoints { get; set; }
@@ -524,6 +667,9 @@ public sealed class ClientPermissionRequest
 
     /// <summary>替换客户端现有的逐目录授权列表。</summary>
     public List<ClientRootPermission>? RootPermissions { get; set; }
+
+    /// <summary>为 true 时按当前安全策略延长现有 token，不改变 token 本身。</summary>
+    public bool? ExtendTokenLifetime { get; set; }
 }
 
 /// <summary>Request body for creating a temporary share from selected shared-root items.</summary>

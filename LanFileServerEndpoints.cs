@@ -1,4 +1,3 @@
-using System.IO.Compression;
 using System.Text.Json;
 
 namespace LanFileServer;
@@ -12,6 +11,7 @@ public static class LanFileServerEndpoints
     public const string CorsPolicyName = "AllowAll";
 
     private static readonly JsonSerializerOptions SseJsonOptions = new(JsonSerializerDefaults.Web);
+    private static readonly TimeSpan SseHeartbeatInterval = TimeSpan.FromSeconds(15);
 
     /// <summary>Maps the service home page, admin page, API endpoints, pairing flow, and temp-share routes.</summary>
     public static WebApplication MapLanFileServerEndpoints(this WebApplication app)
@@ -58,7 +58,16 @@ public static class LanFileServerEndpoints
                 eventHub.Subscribe(),
                 serverEvent => AccessPolicy.CanReceiveServerEvent(auth, serverEvent),
                 new[] { initial },
-                request.HttpContext.RequestAborted);
+                request.HttpContext.RequestAborted,
+                () =>
+                {
+                    auth = store.Authenticate(request);
+                    return CanRead(auth) ? null : new ServerEvent
+                    {
+                        Type = "clients.changed",
+                        Data = new() { ["actorId"] = initial.Data["actorId"], ["clientId"] = initial.Data["actorId"], ["enabled"] = false }
+                    };
+                });
         });
 
         app.MapGet("/api/pair/events", async (HttpRequest request, HttpResponse response, string? requestId) =>
@@ -70,21 +79,27 @@ public static class LanFileServerEndpoints
                 return;
             }
 
+            // 先订阅再读状态，避免漏掉同时到达的审批结果。
+            var subscription = eventHub.Subscribe();
             var pending = store.PairStatus(requestId.Trim());
             if (pending == null)
             {
+                await subscription.DisposeAsync();
                 response.StatusCode = StatusCodes.Status404NotFound;
                 await response.WriteAsync("配对请求不存在", request.HttpContext.RequestAborted);
                 return;
             }
 
-            await WriteSseStream(
-                response,
-                eventHub.Subscribe(),
+            ServerEvent? FinalStatus()
+            {
+                var latest = store.PairStatus(pending.RequestId) ?? pending;
+                return latest.Status == PairStatuses.Pending ? null : PairStatusEvent(latest);
+            }
+
+            await WriteSseStream(response, subscription,
                 serverEvent => PairEventMatches(serverEvent, requestId),
-                new[] { PairStatusEvent(pending) },
-                request.HttpContext.RequestAborted);
-        });
+                new[] { PairStatusEvent(pending) }, request.HttpContext.RequestAborted, FinalStatus);
+        }).RequireRateLimiting(DeploymentSecurity.PairStatusRatePolicy);
     }
 
     private static void MapDeviceEndpoints(WebApplication app, ServerStore store)
@@ -97,7 +112,7 @@ public static class LanFileServerEndpoints
 
         app.MapGet("/api/device", () =>
         {
-            var config = store.Snapshot();
+            var config = store.DeviceSnapshot();
             string host = NetworkHelpers.GetLocalIPv4();
             var network = NetworkPayload(store, config, host);
             return Results.Ok(new
@@ -131,8 +146,8 @@ public static class LanFileServerEndpoints
 
             var config = store.Snapshot();
             string host = NetworkHelpers.GetLocalIPv4();
-            string baseUrl = TempShareBaseUrl(store);
             var network = NetworkPayload(store, config, host);
+            string baseUrl = network.tempShareBaseUrl;
 
             return Results.Ok(new
             {
@@ -158,7 +173,9 @@ public static class LanFileServerEndpoints
                     x.RestrictToAssignedRoots,
                     x.RootPermissions,
                     x.CreatedAt,
-                    x.LastSeenAt
+                    x.LastSeenAt,
+                    x.TokenExpiresAt,
+                    x.TokenRotatedAt
                 }),
                 tempShares = config.TempShares.Select(x => new
                 {
@@ -207,13 +224,31 @@ public static class LanFileServerEndpoints
             return Results.Ok(new
             {
                 settings = SafeNetworkSecurity(config.NetworkSecurity),
-                certificate = CertificateHelpers.GetHttpsCertificateInfo(store),
+                certificate = config.NetworkSecurity.DeploymentMode == DeploymentModes.ReverseProxy
+                    ? new HttpsCertificateInfo { Available = false }
+                    : CertificateHelpers.GetHttpsCertificateInfo(store),
                 http = network.http,
                 https = network.https,
                 preferredAppBaseUrl = network.preferredAppBaseUrl,
                 tempShareBaseUrl = network.tempShareBaseUrl
             });
-        });
+        }).RequireRateLimiting(DeploymentSecurity.AdminRatePolicy);
+
+        app.MapGet("/api/admin/network-security/proxy-config", (HttpRequest request) =>
+        {
+            var auth = store.Authenticate(request);
+            if (!auth.IsAdmin)
+            {
+                return Results.Unauthorized();
+            }
+
+            ServerConfig config = store.Snapshot();
+            return Results.Ok(new
+            {
+                provider = config.NetworkSecurity.ReverseProxyProvider,
+                content = ReverseProxyConfigGenerator.Generate(config)
+            });
+        }).RequireRateLimiting(DeploymentSecurity.AdminRatePolicy);
 
         app.MapPost("/api/admin/network-security", (HttpRequest request, NetworkSecurityUpdateRequest update) =>
         {
@@ -245,7 +280,7 @@ public static class LanFileServerEndpoints
             {
                 return Results.BadRequest(ex.Message);
             }
-        });
+        }).RequireRateLimiting(DeploymentSecurity.AdminRatePolicy);
 
         app.MapPost("/api/admin/roots", (HttpRequest request, AddRootRequest add) =>
         {
@@ -323,7 +358,9 @@ public static class LanFileServerEndpoints
                     client.RestrictToAssignedRoots,
                     client.RootPermissions,
                     client.CreatedAt,
-                    client.LastSeenAt
+                    client.LastSeenAt,
+                    client.TokenExpiresAt,
+                    client.TokenRotatedAt
                 }))
                 : Results.Unauthorized();
         });
@@ -457,7 +494,7 @@ public static class LanFileServerEndpoints
 
             if (string.IsNullOrWhiteSpace(rootId))
             {
-                var roots = store.Snapshot().SharedRoots
+                var roots = store.RootSnapshot()
                     .Select(root => new { Root = root, Permission = EffectiveRootPermission(auth, root) })
                     .Where(entry => entry.Permission != null)
                     .Select(entry => ToSharedRootFileItem(entry.Root, entry.Permission!))
@@ -494,7 +531,7 @@ public static class LanFileServerEndpoints
             }
 
             var items = Directory.GetFileSystemEntries(fullPath)
-                .Where(p => !FileAccessHelpers.IsReparsePoint(p))
+                .Where(p => !FileAccessHelpers.IsUploadStage(p) && !FileAccessHelpers.IsReparsePoint(p))
                 .Select(p => FileAccessHelpers.ToFileItem(root, p, effectivePermission))
                 .ToList();
 
@@ -537,7 +574,7 @@ public static class LanFileServerEndpoints
 
             store.AddLog(request, auth, "download", $"{root.Id}:{path}", "ok");
             return FileAccessHelpers.FileResult(fullPath, download: true);
-        });
+        }).RequireRateLimiting(DeploymentSecurity.TransferRatePolicy);
 
         app.MapGet("/api/view", (HttpRequest request, string? rootId, string? path) =>
         {
@@ -571,7 +608,7 @@ public static class LanFileServerEndpoints
 
             store.AddLog(request, auth, "view", $"{root.Id}:{path}", "ok");
             return FileAccessHelpers.FileResult(fullPath, download: false);
-        });
+        }).RequireRateLimiting(DeploymentSecurity.TransferRatePolicy);
 
         app.MapGet("/api/stream", (HttpRequest request, string? rootId, string? path) =>
         {
@@ -604,7 +641,7 @@ public static class LanFileServerEndpoints
             }
 
             return FileAccessHelpers.FileResult(fullPath, download: false);
-        });
+        }).RequireRateLimiting(DeploymentSecurity.TransferRatePolicy);
 
         app.MapGet("/api/preview/text", async (HttpRequest request, string? rootId, string? path, int? maxChars) =>
         {
@@ -712,7 +749,8 @@ public static class LanFileServerEndpoints
                 return Results.BadRequest("只支持 FormData 上传");
             }
 
-            var form = await request.ReadFormAsync();
+            var cancellation = request.HttpContext.RequestAborted;
+            var form = await request.ReadFormAsync(cancellation);
             if (form.Files.Count == 0)
             {
                 return Results.BadRequest("未找到上传文件");
@@ -722,25 +760,29 @@ public static class LanFileServerEndpoints
             Directory.CreateDirectory(targetFolder);
 
             var saved = new List<string>();
+            var destinations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var file in form.Files)
             {
-                if (file.Length <= 0)
-                {
-                    continue;
-                }
-
                 string safeName = SafeUploadRelativePath(file.FileName);
                 string savePath = FileAccessHelpers.SafePath(targetFolder, safeName);
-                Directory.CreateDirectory(Path.GetDirectoryName(savePath) ?? targetFolder);
-                await using var stream = new FileStream(savePath, FileMode.Create, FileAccess.Write, FileShare.None);
-                await file.CopyToAsync(stream);
+                if (!destinations.Add(savePath) || FileAccessHelpers.IsUploadStage(savePath))
+                {
+                    return Results.Conflict("本批次包含重名或保留名称，请重命名后重试");
+                }
                 saved.Add(safeName);
+            }
+
+            for (int index = 0; index < saved.Count; index++)
+            {
+                string savePath = FileAccessHelpers.SafePath(targetFolder, saved[index]);
+                await using var source = form.Files[index].OpenReadStream();
+                await FileAccessHelpers.SaveUploadAsync(source, savePath, cancellation);
             }
 
             store.AddLog(request, auth, "upload", $"{root.Id}:{path ?? "/"}", $"ok:{saved.Count}");
             PublishFilesChanged(eventHub, "api-upload", root, path, saved.Count);
             return Results.Ok(new { message = "文件上传成功", count = saved.Count, files = saved });
-        });
+        }).RequireRateLimiting(DeploymentSecurity.TransferRatePolicy);
 
         app.MapPost("/api/files/delete", (HttpRequest request, BatchFileRequest batch) =>
         {
@@ -918,48 +960,31 @@ public static class LanFileServerEndpoints
                 return Results.BadRequest("未选择文件或文件夹");
             }
 
-            var memoryStream = new MemoryStream();
-            var added = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            using (var archive = new ZipArchive(memoryStream, ZipArchiveMode.Create, leaveOpen: true))
+            var zip = new ZipDownload(request.HttpContext.RequestAborted);
+            foreach (var item in items)
             {
-                foreach (var item in items)
+                var root = ResolveRoot(store, item.RootId);
+                if (root == null)
                 {
-                    var root = ResolveRoot(store, item.RootId);
-                    if (root == null)
-                    {
-                        memoryStream.Dispose();
-                        return Results.BadRequest("共享路径已不存在，请刷新后重试");
-                    }
-
-                    if (!CanRead(auth, root))
-                    {
-                        memoryStream.Dispose();
-                        return WriteAccessDenied(auth);
-                    }
-
-                    if (!EnsureRootAllowed(root, out string rootMessage))
-                    {
-                        memoryStream.Dispose();
-                        return Results.BadRequest(rootMessage);
-                    }
-
-                    string fullPath = FileAccessHelpers.SafePath(root.PhysicalPath, item.Path);
-                    FileAccessHelpers.AddToZip(archive, root, fullPath, added);
+                    return Results.BadRequest("共享路径已不存在，请刷新后重试");
+                }
+                if (!CanRead(auth, root))
+                {
+                    return WriteAccessDenied(auth);
+                }
+                if (!EnsureRootAllowed(root, out string rootMessage))
+                {
+                    return Results.BadRequest(rootMessage);
+                }
+                if (!zip.Add(FileAccessHelpers.SafePath(root.PhysicalPath, item.Path), item.Path, root))
+                {
+                    return Results.NotFound("选中的文件或目录已不可用，请刷新后重试");
                 }
             }
-
-            if (added.Count == 0)
-            {
-                memoryStream.Dispose();
-                return Results.NotFound("没有可下载的文件");
-            }
-
-            memoryStream.Position = 0;
             string fileName = $"LanFileServer-selected-{DateTime.Now:yyyyMMddHHmmss}.zip";
-            store.AddLog(request, auth, "download-zip", $"{items.Count} item(s)", "ok");
-            return Results.File(memoryStream, "application/zip", fileName);
-        });
+            store.AddLog(request, auth, "download-zip", $"{items.Count} item(s)", "started");
+            return zip.Result(fileName);
+        }).RequireRateLimiting(DeploymentSecurity.TransferRatePolicy);
     }
 
     private static void MapPairingEndpoints(WebApplication app, ServerStore store, ServerEventHub eventHub)
@@ -973,7 +998,7 @@ public static class LanFileServerEndpoints
             }
 
             var ticket = store.CreatePairTicket(TimeSpan.FromMinutes(2));
-            var config = store.Snapshot();
+            var config = store.DeviceSnapshot();
             string host = NetworkHelpers.GetLocalIPv4();
             var network = NetworkPayload(store, config, host);
             var payload = new
@@ -1024,7 +1049,7 @@ public static class LanFileServerEndpoints
             {
                 return Results.BadRequest(ex.Message);
             }
-        });
+        }).RequireRateLimiting(DeploymentSecurity.PairingRatePolicy);
 
         app.MapGet("/api/pair/status", (string requestId) =>
         {
@@ -1034,7 +1059,7 @@ public static class LanFileServerEndpoints
                 return Results.NotFound("配对请求不存在");
             }
 
-            var config = store.Snapshot();
+            var config = store.DeviceSnapshot();
             string host = NetworkHelpers.GetLocalIPv4();
             var network = NetworkPayload(store, config, host);
             return Results.Ok(new
@@ -1043,6 +1068,7 @@ public static class LanFileServerEndpoints
                 pending.Status,
                 pending.Permission,
                 pending.ExpiresAt,
+                pending.ClientTokenExpiresAt,
                 token = pending.Status == PairStatuses.Approved ? pending.IssuedToken : null,
                 server = pending.Status == PairStatuses.Approved ? new
                 {
@@ -1057,7 +1083,7 @@ public static class LanFileServerEndpoints
                     certificateFingerprint = network.certificateFingerprint
                 } : null
             });
-        });
+        }).RequireRateLimiting(DeploymentSecurity.PairStatusRatePolicy);
 
         app.MapGet("/api/admin/pairing/requests", (HttpRequest request) =>
         {
@@ -1292,45 +1318,44 @@ public static class LanFileServerEndpoints
             }
 
             return Results.Content(HtmlPages.TempShare(share), "text/html; charset=utf-8");
-        });
+        }).RequireRateLimiting(DeploymentSecurity.TransferRatePolicy);
 
-        app.MapGet("/share/{id}/download-all", (string id, string? key) =>
+        app.MapGet("/share/{id}/download-all", (string id, string? key, CancellationToken cancellation) =>
+        {
+            var share = store.GetTempShare(id, key);
+            return share == null
+                ? Results.NotFound("临时分享不存在、已撤销、已过期或下载次数已用尽")
+                : ShareArchive(store, eventHub, share, share.Items, share.Name, cancellation);
+        }).RequireRateLimiting(DeploymentSecurity.TransferRatePolicy);
+
+        app.MapPost("/share/{id}/download-selected", async (HttpRequest request, string id, string? key, CancellationToken cancellation) =>
         {
             var share = store.GetTempShare(id, key);
             if (share == null)
             {
-                return Results.NotFound("临时分享不存在、已撤销、已过期或下载次数已用尽");
+                return Results.NotFound("临时分享已失效或下载次数已用尽");
+            }
+            if (!request.HasFormContentType || request.ContentLength is not (>= 1 and <= 65536))
+            {
+                return Results.BadRequest("请选择要打包的项目");
             }
 
-            var memoryStream = new MemoryStream();
-            var added = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            using (var archive = new ZipArchive(memoryStream, ZipArchiveMode.Create, leaveOpen: true))
+            var form = await request.ReadFormAsync(cancellation);
+            var selected = new SortedSet<int>();
+            foreach (string? value in form["item"])
             {
-                foreach (var item in share.Items)
+                if (!int.TryParse(value, out int index) || index < 0 || index >= share.Items.Count)
                 {
-                    AddTempShareItemToZip(archive, store, item, added);
+                    return Results.BadRequest("选择的项目无效");
                 }
+                selected.Add(index);
             }
+            return selected.Count == 0
+                ? Results.BadRequest("请选择要打包的项目")
+                : ShareArchive(store, eventHub, share, selected.Select(i => share.Items[i]), share.Name, cancellation);
+        }).RequireRateLimiting(DeploymentSecurity.TransferRatePolicy);
 
-            if (added.Count == 0)
-            {
-                memoryStream.Dispose();
-                return Results.NotFound("没有可下载的文件或文件夹");
-            }
-
-            memoryStream.Position = 0;
-            if (!store.TryRecordTempShareDownload(id))
-            {
-                memoryStream.Dispose();
-                return Results.BadRequest("下载次数已用尽");
-            }
-
-            PublishTempShareChanged(eventHub, "downloaded", share);
-            string zipName = $"{SafeFileName(share.Name)}-{DateTime.Now:yyyyMMddHHmmss}.zip";
-            return Results.File(memoryStream, "application/zip", zipName);
-        });
-
-        app.MapGet("/share/{id}/download", (string id, string? key, string? rootId, string? path) =>
+        app.MapGet("/share/{id}/download", (string id, string? key, string? rootId, string? path, CancellationToken cancellation) =>
         {
             var share = store.GetTempShare(id, key);
             if (share == null)
@@ -1353,6 +1378,10 @@ public static class LanFileServerEndpoints
             if (!string.IsNullOrWhiteSpace(item.PhysicalPath))
             {
                 fullPath = item.PhysicalPath;
+                if (FileAccessHelpers.PathTraversesReparsePoint(fullPath) || FileAccessHelpers.IsUploadStage(fullPath))
+                {
+                    return Results.NotFound("所选项目已不可用");
+                }
             }
             else
             {
@@ -1386,39 +1415,9 @@ public static class LanFileServerEndpoints
                 return Results.NotFound("文件或文件夹不存在");
             }
 
-            var memoryStream = new MemoryStream();
-            var added = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            using (var archive = new ZipArchive(memoryStream, ZipArchiveMode.Create, leaveOpen: true))
-            {
-                if (root == null)
-                {
-                    FileAccessHelpers.AddDirectPathToZip(archive, fullPath, added);
-                }
-                else
-                {
-                    FileAccessHelpers.AddToZip(archive, root, fullPath, added);
-                }
-            }
-
-            if (added.Count == 0)
-            {
-                memoryStream.Dispose();
-                return Results.NotFound("文件夹为空");
-            }
-
-            memoryStream.Position = 0;
-            if (!store.TryRecordTempShareDownload(id))
-            {
-                memoryStream.Dispose();
-                return Results.BadRequest("下载次数已用尽");
-            }
-
-            PublishTempShareChanged(eventHub, "downloaded", share);
-            string zipName = root == null
-                ? $"{Path.GetFileName(fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))}-{DateTime.Now:yyyyMMddHHmmss}.zip"
-                : $"{root.Name}-{DateTime.Now:yyyyMMddHHmmss}.zip";
-            return Results.File(memoryStream, "application/zip", zipName);
-        });
+            string name = root?.Name ?? Path.GetFileName(Path.TrimEndingDirectorySeparator(fullPath));
+            return ShareArchive(store, eventHub, share, [item], name, cancellation);
+        }).RequireRateLimiting(DeploymentSecurity.TransferRatePolicy);
     }
 
     private static async Task WriteSseStream(
@@ -1426,7 +1425,8 @@ public static class LanFileServerEndpoints
         ServerEventSubscription subscription,
         Func<ServerEvent, bool> shouldSend,
         IEnumerable<ServerEvent> initialEvents,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<ServerEvent?> terminalEvent)
     {
         response.ContentType = "text/event-stream; charset=utf-8";
         response.Headers.CacheControl = "no-cache";
@@ -1436,16 +1436,61 @@ public static class LanFileServerEndpoints
         {
             try
             {
+                if (terminalEvent() is { } final)
+                {
+                    await WriteSseEvent(response, final, cancellationToken);
+                    return;
+                }
                 foreach (var initialEvent in initialEvents)
                 {
                     await WriteSseEvent(response, initialEvent, cancellationToken);
                 }
 
-                await foreach (var serverEvent in subscription.Reader.ReadAllAsync(cancellationToken))
+                using var heartbeat = new PeriodicTimer(SseHeartbeatInterval);
+                Task<bool> eventReady = subscription.Reader.WaitToReadAsync(cancellationToken).AsTask();
+                Task<bool> heartbeatReady = heartbeat.WaitForNextTickAsync(cancellationToken).AsTask();
+
+                while (!cancellationToken.IsCancellationRequested)
                 {
-                    if (shouldSend(serverEvent))
+                    await Task.WhenAny(eventReady, heartbeatReady);
+                    if (heartbeatReady.IsCompleted)
                     {
-                        await WriteSseEvent(response, serverEvent, cancellationToken);
+                        if (!await heartbeatReady)
+                        {
+                            break;
+                        }
+
+                        if (terminalEvent() is { } expired)
+                        {
+                            await WriteSseEvent(response, expired, cancellationToken);
+                            return;
+                        }
+                        await response.WriteAsync(": heartbeat\n\n", cancellationToken);
+                        await response.Body.FlushAsync(cancellationToken);
+                        heartbeatReady = heartbeat.WaitForNextTickAsync(cancellationToken).AsTask();
+                    }
+
+                    if (eventReady.IsCompleted)
+                    {
+                        if (!await eventReady)
+                        {
+                            break;
+                        }
+
+                        if (subscription.Reader.TryRead(out ServerEvent? serverEvent))
+                        {
+                            if (terminalEvent() is { } changed)
+                            {
+                                await WriteSseEvent(response, changed, cancellationToken);
+                                return;
+                            }
+                            if (shouldSend(serverEvent))
+                            {
+                                await WriteSseEvent(response, serverEvent, cancellationToken);
+                            }
+                        }
+
+                        eventReady = subscription.Reader.WaitToReadAsync(cancellationToken).AsTask();
                     }
                 }
             }
@@ -1571,20 +1616,32 @@ public static class LanFileServerEndpoints
     private static dynamic NetworkPayload(ServerStore store, ServerConfig config, string host)
     {
         var security = config.NetworkSecurity;
+        bool publicMode = security.DeploymentMode != DeploymentModes.Lan;
+        bool proxyMode = security.DeploymentMode == DeploymentModes.ReverseProxy;
         string httpBaseUrl = string.IsNullOrWhiteSpace(security.PublicHttpBaseUrl)
             ? $"http://{host}:{config.Port}"
             : security.PublicHttpBaseUrl!;
         string httpsBaseUrl = string.IsNullOrWhiteSpace(security.PublicHttpsBaseUrl)
             ? $"https://{host}:{security.HttpsPort}"
             : security.PublicHttpsBaseUrl!;
-        var certificate = CertificateHelpers.GetHttpsCertificateInfo(store);
-        bool httpsAvailable = security.EnableHttps &&
-            !string.Equals(security.HttpsMode, HttpsModes.Disabled, StringComparison.OrdinalIgnoreCase) &&
-            certificate.Available;
+        var certificate = proxyMode
+            ? new HttpsCertificateInfo { Available = false }
+            : store.ListenerCertificate ?? CertificateHelpers.GetHttpsCertificateInfo(store);
+        int publicHttpsPort = Uri.TryCreate(httpsBaseUrl, UriKind.Absolute, out Uri? publicHttpsUri)
+            ? publicHttpsUri.Port
+            : security.HttpsPort;
+        bool localHttpsAvailable = security.EnableHttps &&
+            security.HttpsMode != HttpsModes.Disabled && certificate.Available;
+        bool httpsAvailable = proxyMode
+            ? !string.IsNullOrWhiteSpace(security.PublicHttpsBaseUrl)
+            : localHttpsAvailable;
+        string? certificateFingerprint = security.HttpsMode == HttpsModes.SelfSigned && !proxyMode
+            ? certificate.FingerprintSha256
+            : null;
 
         var http = new
         {
-            enabled = security.EnableHttp,
+            enabled = publicMode ? !string.IsNullOrWhiteSpace(security.PublicHttpBaseUrl) : security.EnableHttp,
             host,
             port = config.Port,
             baseUrl = httpBaseUrl,
@@ -1594,10 +1651,10 @@ public static class LanFileServerEndpoints
         {
             enabled = httpsAvailable,
             host,
-            port = security.HttpsPort,
-            mode = security.HttpsMode,
+            port = publicHttpsPort,
+            mode = proxyMode ? "proxy" : security.HttpsMode,
             baseUrl = httpsBaseUrl,
-            certificateFingerprint = certificate.FingerprintSha256,
+            certificateFingerprint,
             certificateSubject = certificate.Subject,
             certificateNotAfter = certificate.NotAfter,
             publicBaseUrl = security.PublicHttpsBaseUrl,
@@ -1609,8 +1666,10 @@ public static class LanFileServerEndpoints
             http,
             https,
             preferredAppBaseUrl = httpsAvailable ? httpsBaseUrl : httpBaseUrl,
-            tempShareBaseUrl = security.EnableHttp ? httpBaseUrl : httpsAvailable ? httpsBaseUrl : httpBaseUrl,
-            certificateFingerprint = certificate.FingerprintSha256
+            tempShareBaseUrl = publicMode && httpsAvailable
+                ? httpsBaseUrl
+                : security.EnableHttp ? httpBaseUrl : httpsBaseUrl,
+            certificateFingerprint
         };
     }
 
@@ -1620,12 +1679,24 @@ public static class LanFileServerEndpoints
         {
             security.EnableHttp,
             security.EnableHttps,
+            security.DeploymentMode,
+            security.ReverseProxyProvider,
             security.HttpsPort,
             security.HttpsMode,
             security.PfxPath,
-            hasPfxPassword = !string.IsNullOrEmpty(security.PfxPassword),
+            hasPfxPassword = !string.IsNullOrEmpty(security.ProtectedPfxPassword) ||
+                !string.IsNullOrEmpty(security.PfxPassword),
             security.PublicHttpsBaseUrl,
             security.PublicHttpBaseUrl,
+            security.AdminAccessMode,
+            security.TrustedAdminNetworks,
+            security.TrustedProxyAddresses,
+            security.AllowedHosts,
+            security.AllowedCorsOrigins,
+            security.RequireHttpsForRemote,
+            security.EnableRateLimiting,
+            security.ClientTokenLifetimeDays,
+            security.MaxUploadBytes,
             security.Endpoints
         };
     }
@@ -1674,7 +1745,7 @@ public static class LanFileServerEndpoints
 
     private static string TempShareBaseUrl(ServerStore store)
     {
-        var config = store.Snapshot();
+        var config = store.DeviceSnapshot();
         string host = NetworkHelpers.GetLocalIPv4();
         var network = NetworkPayload(store, config, host);
         return network.tempShareBaseUrl;
@@ -1761,8 +1832,8 @@ public static class LanFileServerEndpoints
         return sortKey switch
         {
             "type" => descending
-                ? grouped.ThenByDescending(item => item.Type).ThenBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase)
-                : grouped.ThenBy(item => item.Type).ThenBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase),
+                ? grouped.ThenByDescending(FileExtension, StringComparer.OrdinalIgnoreCase).ThenBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase)
+                : grouped.ThenBy(FileExtension, StringComparer.OrdinalIgnoreCase).ThenBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase),
             "size" => descending
                 ? grouped.ThenByDescending(item => item.Size).ThenBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase)
                 : grouped.ThenBy(item => item.Size).ThenBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase),
@@ -1773,6 +1844,8 @@ public static class LanFileServerEndpoints
                 ? grouped.ThenByDescending(item => item.Name, StringComparer.CurrentCultureIgnoreCase)
                 : grouped.ThenBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase)
         };
+
+        static string FileExtension(FileItem item) => item.Type == "folder" ? "" : Path.GetExtension(item.Name);
     }
 
     private static bool EnsureRootAllowed(SharedRoot root, out string message)
@@ -1821,31 +1894,41 @@ public static class LanFileServerEndpoints
         };
     }
 
-    private static void AddTempShareItemToZip(
-        ZipArchive archive,
-        ServerStore store,
-        FileSelection item,
-        HashSet<string> added)
+    private static IResult ShareArchive(ServerStore store, ServerEventHub events, TempShare share,
+        IEnumerable<FileSelection> items, string name, CancellationToken cancellation)
     {
-        if (!string.IsNullOrWhiteSpace(item.PhysicalPath))
+        var zip = new ZipDownload(cancellation);
+        foreach (var item in items)
         {
-            FileAccessHelpers.AddDirectPathToZip(archive, item.PhysicalPath, added, item.Path);
-            return;
+            cancellation.ThrowIfCancellationRequested();
+            SharedRoot? root = null;
+            string? path = item.PhysicalPath;
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                root = store.FindRoot(item.RootId);
+                if (root == null || !EnsureRootAllowed(root, out _))
+                {
+                    return Results.NotFound("共享路径已不可用");
+                }
+                path = FileAccessHelpers.SafePath(root.PhysicalPath, item.Path);
+            }
+            if (!zip.Add(path, item.Path, root))
+            {
+                return Results.NotFound("所选项目已不可用，请重新选择");
+            }
         }
 
-        var root = ResolveRoot(store, item.RootId);
-        if (root == null)
+        if (share.Items.Count == 0)
         {
-            return;
+            return Results.NotFound("没有可下载的项目");
         }
-
-        if (SharedRootSafety.IsProtectedSharedRoot(root.PhysicalPath))
+        cancellation.ThrowIfCancellationRequested();
+        if (!store.TryRecordTempShareDownload(share.Id))
         {
-            return;
+            return Results.BadRequest("临时分享已失效或下载次数已用尽");
         }
-
-        string fullPath = FileAccessHelpers.SafePath(root.PhysicalPath, item.Path);
-        FileAccessHelpers.AddToZip(archive, root, fullPath, added);
+        PublishTempShareChanged(events, "downloaded", share);
+        return zip.Result($"{SafeFileName(name)}-{DateTime.Now:yyyyMMddHHmmss}.zip");
     }
 
     private static string SafeFileName(string value)

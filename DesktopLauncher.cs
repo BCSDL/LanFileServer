@@ -95,7 +95,7 @@ public static class DesktopLauncher
     {
         var parameters = ParseQuery(uri.Query);
         string token = parameters.GetValueOrDefault("token", "");
-        int port = int.TryParse(parameters.GetValueOrDefault("port", ""), out int parsedPort) ? parsedPort : AppPaths.DefaultPort;
+        var store = new ServerStore(AppContext.BaseDirectory);
         string name = parameters.GetValueOrDefault("name", "");
         string permission = parameters.GetValueOrDefault("permission", Permissions.ReadOnly);
         bool promptPermission = string.Equals(parameters.GetValueOrDefault("promptPermission", ""), "1", StringComparison.OrdinalIgnoreCase);
@@ -139,7 +139,7 @@ public static class DesktopLauncher
             return;
         }
 
-        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        using var client = CreateLocalHttpClient(store, TimeSpan.FromSeconds(10));
         var request = new AddRootRequest
         {
             Name = string.IsNullOrWhiteSpace(name) ? Path.GetFileName(selectedPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)) : name,
@@ -147,7 +147,7 @@ public static class DesktopLauncher
             Permission = selectedPermission
         };
 
-        using var message = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{port}/api/admin/roots")
+        using var message = new HttpRequestMessage(HttpMethod.Post, $"{LocalAdminBaseUrl(store)}/api/admin/roots")
         {
             Content = JsonContent.Create(request)
         };
@@ -211,8 +211,7 @@ public static class DesktopLauncher
         {
             EnsureBackendAvailable();
             var store = new ServerStore(AppContext.BaseDirectory);
-            using var client = new HttpClient();
-            client.Timeout = TimeSpan.FromSeconds(10);
+            using var client = CreateLocalHttpClient(store, TimeSpan.FromSeconds(10));
 
             var request = new TempSharePathRequest
             {
@@ -223,7 +222,7 @@ public static class DesktopLauncher
                 MaxDownloads = Math.Max(3, targetPaths.Count)
             };
 
-            using var message = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{store.Port}/api/admin/temp-shares/path")
+            using var message = new HttpRequestMessage(HttpMethod.Post, $"{LocalAdminBaseUrl(store)}/api/admin/temp-shares/path")
             {
                 Content = JsonContent.Create(request)
             };
@@ -407,7 +406,7 @@ public static class DesktopLauncher
         {
             EnsureBackendAvailable();
             var store = new ServerStore(AppContext.BaseDirectory);
-            string url = $"http://127.0.0.1:{store.Port}/admin?token={Uri.EscapeDataString(store.AdminToken)}";
+            string url = $"{LocalAdminBaseUrl(store)}/admin#token={Uri.EscapeDataString(store.AdminToken)}";
             Process.Start(new ProcessStartInfo { FileName = url, UseShellExecute = true });
         }
         catch (Exception ex)
@@ -419,19 +418,19 @@ public static class DesktopLauncher
     private static void EnsureBackendAvailable()
     {
         var store = new ServerStore(AppContext.BaseDirectory);
-        if (WaitForPing(store.Port, TimeSpan.FromSeconds(1)))
+        if (WaitForPing(store, TimeSpan.FromSeconds(1)))
         {
             return;
         }
 
         WindowsIntegration.StartService();
-        if (WaitForPing(store.Port, TimeSpan.FromSeconds(8)))
+        if (WaitForPing(store, TimeSpan.FromSeconds(8)))
         {
             return;
         }
 
         StartUserBackend();
-        if (WaitForPing(store.Port, TimeSpan.FromSeconds(8)))
+        if (WaitForPing(store, TimeSpan.FromSeconds(8)))
         {
             return;
         }
@@ -459,17 +458,17 @@ public static class DesktopLauncher
         }
     }
 
-    private static bool WaitForPing(int port, TimeSpan timeout)
+    private static bool WaitForPing(ServerStore store, TimeSpan timeout)
     {
         DateTime deadline = DateTime.UtcNow.Add(timeout);
-        using var client = new HttpClient();
-        client.Timeout = TimeSpan.FromMilliseconds(800);
+        using var client = CreateLocalHttpClient(store, TimeSpan.FromMilliseconds(800));
+        string baseUrl = LocalAdminBaseUrl(store);
 
         while (DateTime.UtcNow < deadline)
         {
             try
             {
-                using HttpResponseMessage response = client.GetAsync($"http://127.0.0.1:{port}/api/ping").GetAwaiter().GetResult();
+                using HttpResponseMessage response = client.GetAsync($"{baseUrl}/api/ping").GetAwaiter().GetResult();
                 if (response.IsSuccessStatusCode)
                 {
                     return true;
@@ -482,6 +481,27 @@ public static class DesktopLauncher
         }
 
         return false;
+    }
+
+    private static string LocalAdminBaseUrl(ServerStore store)
+    {
+        NetworkSecurityConfig security = store.NetworkSecuritySnapshot();
+        return security.DeploymentMode != DeploymentModes.Lan || store.IsHttpEnabled
+            ? $"http://127.0.0.1:{store.Port}"
+            : $"https://localhost:{store.HttpsPort}";
+    }
+
+    private static HttpClient CreateLocalHttpClient(ServerStore store, TimeSpan timeout)
+    {
+        var handler = new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false };
+        if (!store.IsHttpEnabled && store.IsHttpsEnabled)
+        {
+            var expected = CertificateHelpers.GetHttpsCertificateInfo(store);
+            handler.ServerCertificateCustomValidationCallback = (message, certificate, _, _) =>
+                message.RequestUri?.IsLoopback == true && certificate != null && expected.Available &&
+                SecurityHelpers.FixedTimeEquals(expected.FingerprintSha256, CertificateHelpers.CertificateFingerprintSha256(certificate));
+        }
+        return new HttpClient(handler) { Timeout = timeout };
     }
 
     private static void RunSta(Action action)
@@ -693,7 +713,7 @@ public static class DesktopLauncher
             var store = new ServerStore(AppContext.BaseDirectory);
             _token.Text = store.AdminToken;
             bool installed = WindowsIntegration.IsServiceInstalled();
-            bool running = WaitForPing(store.Port, TimeSpan.FromMilliseconds(900));
+            bool running = WaitForPing(store, TimeSpan.FromMilliseconds(900));
             _status.Text = $"配置文件：{store.ConfigPath}\r\n服务状态：{(running ? "运行中" : installed ? "已安装但未响应" : "未安装")}";
         }
 

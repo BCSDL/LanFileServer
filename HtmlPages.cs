@@ -54,7 +54,7 @@ public static class HtmlPages
             return $"""
             <li>
                 <label class="item-select" for="share-item-{index}">
-                    <input id="share-item-{index}" class="item-check" type="checkbox" data-url="{encodedHref}" checked>
+                    <input id="share-item-{index}" class="item-check" type="checkbox" name="item" value="{index}" data-url="{encodedHref}" checked>
                     <span>{encodedName}</span>
                 </label>
                 <a href="{encodedHref}">下载</a>
@@ -76,7 +76,7 @@ public static class HtmlPages
     <style>
         body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; background: #f7f8fa; color: #1f2933; }
         main { max-width: 820px; margin: 0 auto; padding: 28px 18px; }
-        h1 { font-size: 24px; margin: 0 0 8px; }
+        h1 { font-size: 24px; margin: 0 0 8px; overflow-wrap: anywhere; }
         .muted { color: #667085; }
         .actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 16px; }
         .select-all, .item-select { display: flex; align-items: center; gap: 10px; min-width: 0; }
@@ -90,40 +90,59 @@ public static class HtmlPages
         li:last-child { border-bottom: 0; }
         a { color: #0f766e; font-weight: 650; text-decoration: none; white-space: nowrap; }
         .download-all { display: inline-flex; align-items: center; background: #fff; }
+        #zip-selected { background: transparent; color: #0f766e; }
+        #zip-selected[hidden] { display: none; }
         .item-select span { word-break: break-all; }
         #selection-status { margin-left: auto; }
         @media (max-width: 560px) { #selection-status { width: 100%; margin-left: 0; } li { align-items: flex-start; } }
+        @media (prefers-color-scheme: dark) {
+            body { background: #101418; color: #e7edf3; color-scheme: dark; }
+            ul, .download-all { background: #171c22; border-color: #384453; }
+            li { border-color: #384453; }
+            a, #zip-selected { color: #5eead4; }
+            .muted { color: #b0bccb; }
+            button:disabled { background: #252c34; color: #9aa7b5; border-color: #384453; }
+        }
     </style>
 </head>
 <body>
     <main>
         <h1>{{HtmlEncoder.Default.Encode(share.Name)}}</h1>
         <p class="muted">此链接将在 {{share.ExpiresAt.ToLocalTime():yyyy-MM-dd HH:mm:ss}} 过期。</p>
-        <p class="muted">剩余下载次数：{{remainingDownloads}} / {{share.MaxDownloads}}</p>
+        <p class="muted">剩余下载次数：{{remainingDownloads}} / {{share.MaxDownloads}} · 每个 ZIP 计 1 次</p>
+        <form method="post" action="/share/{{Uri.EscapeDataString(share.Id)}}/download-selected?key={{Uri.EscapeDataString(share.Key)}}">
         <div class="actions">
             <label class="select-all"><input id="select-all" type="checkbox" checked>全选</label>
             <button id="download-selected" type="button">直接下载所选</button>
+            <button id="zip-selected" type="submit" hidden>打包所选 ZIP</button>
             {{downloadAll}}
-            <span id="selection-status" class="muted"></span>
+            <span id="selection-status" role="status" class="muted"></span>
         </div>
         <ul>
             {{rows}}
         </ul>
+        </form>
     </main>
     <script>
         const remainingDownloads = {{remainingDownloads}};
         const itemChecks = [...document.querySelectorAll('.item-check')];
         const selectAll = document.getElementById('select-all');
         const downloadSelected = document.getElementById('download-selected');
+        const zipSelected = document.getElementById('zip-selected');
+        const zipAll = document.querySelector('.download-all');
         const selectionStatus = document.getElementById('selection-status');
 
         function updateSelection() {
             const selectedCount = itemChecks.filter(item => item.checked).length;
             selectAll.checked = selectedCount === itemChecks.length;
             selectAll.indeterminate = selectedCount > 0 && selectedCount < itemChecks.length;
-            downloadSelected.disabled = selectedCount === 0;
+            downloadSelected.disabled = selectedCount === 0 || selectedCount > remainingDownloads;
+            zipSelected.hidden = !selectAll.indeterminate;
+            if (zipAll) zipAll.style.display = selectAll.checked ? '' : 'none';
             downloadSelected.textContent = `直接下载所选 (${selectedCount})`;
-            selectionStatus.textContent = `剩余下载次数：${remainingDownloads}`;
+            selectionStatus.textContent = selectedCount > remainingDownloads
+                ? '逐项下载次数不足，可打包下载'
+                : `已选 ${selectedCount} / ${itemChecks.length} 项`;
         }
 
         selectAll.addEventListener('change', () => {
@@ -150,7 +169,7 @@ public static class HtmlPages
                 anchor.remove();
             }
 
-            selectionStatus.textContent = `已启动 ${selected.length} 个下载任务`;
+            selectionStatus.textContent = `已向浏览器请求 ${selected.length} 个下载`;
         });
 
         updateSelection();
@@ -276,7 +295,16 @@ public static class HtmlPages
         .client-root-editor h2 { margin-bottom: 8px; }
         .client-root-editor label { display: inline-flex; align-items: center; gap: 7px; }
         .client-root-editor table input[type="checkbox"] { display: block; margin: 0 auto; }
+        .security-grid { display: grid; grid-template-columns: repeat(3, minmax(220px, 1fr)); gap: 10px; }
+        .field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+        .field label { color: var(--muted); font-size: 13px; }
+        .field input, .field select, .field textarea { width: 100%; min-width: 0; }
+        .field textarea { min-height: 76px; resize: vertical; }
+        .security-checks { display: flex; flex-wrap: wrap; gap: 16px; margin: 12px 0; }
+        .security-checks label { display: inline-flex; align-items: center; gap: 7px; }
+        .config-preview { max-height: 360px; overflow: auto; padding: 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--input); white-space: pre-wrap; word-break: break-word; }
         @media (max-width: 900px) { .grid, .two-col { grid-template-columns: 1fr; } header { align-items: stretch; } input, select, button { flex: 1 1 130px; min-width: 0; } }
+        @media (max-width: 900px) { .security-grid { grid-template-columns: 1fr; } }
     </style>
 </head>
 <body>
@@ -302,6 +330,39 @@ public static class HtmlPages
             <span id="device-info" class="muted"></span>
         </div>
         <div class="status" id="status"></div>
+    </section>
+
+    <section class="panel">
+        <h2>网络部署与零信任</h2>
+        <div class="security-grid">
+            <div class="field"><label for="deployment-mode">部署模式</label><select id="deployment-mode"><option value="lan">局域网</option><option value="publicdirect">公网直连</option><option value="reverseproxy">反向代理</option></select></div>
+            <div class="field proxy-field"><label for="proxy-provider">反向代理</label><select id="proxy-provider"><option value="caddy">Caddy</option><option value="iis">IIS</option><option value="nginx">Nginx</option><option value="custom">自定义代理</option></select></div>
+            <div class="field"><label for="public-https-url">HTTPS 公网基础地址</label><input id="public-https-url" placeholder="https://files.example.com"></div>
+            <div class="field direct-cert-field"><label for="https-mode">本机 HTTPS 证书</label><select id="https-mode"><option value="selfsigned">Windows 自签名</option><option value="pfx">PFX 正式证书</option><option value="disabled">关闭本机 HTTPS</option></select></div>
+            <div class="field direct-cert-field"><label for="https-port">本机 HTTPS 端口</label><input id="https-port" type="number" min="1" max="65535"></div>
+            <div class="field pfx-field"><label for="pfx-path">PFX 证书路径</label><input id="pfx-path" placeholder="C:\Certificates\server.pfx"></div>
+            <div class="field pfx-field"><label for="pfx-password">PFX 密码（留空保持不变）</label><input id="pfx-password" type="password" autocomplete="new-password"></div>
+            <div class="field pfx-field"><label><input id="clear-pfx-password" type="checkbox">清除已保存的 PFX 密码</label></div>
+            <div class="field"><label for="admin-access-mode">管理页面范围</label><select id="admin-access-mode"><option value="localonly">仅本机</option><option value="trustednetworks">本机和受信任私有网段</option></select></div>
+            <div class="field admin-network-field"><label for="trusted-admin-networks">管理员网段 CIDR，每行一个</label><textarea id="trusted-admin-networks" placeholder="192.168.10.0/24"></textarea></div>
+            <div class="field proxy-field"><label for="trusted-proxies">可信代理 IP，每行一个</label><textarea id="trusted-proxies" placeholder="127.0.0.1&#10;::1"></textarea></div>
+            <div class="field"><label for="allowed-hosts">额外允许 Host，每行一个</label><textarea id="allowed-hosts" placeholder="files-backup.example.com"></textarea></div>
+            <div class="field"><label for="allowed-origins">允许跨域 HTTPS Origin，每行一个</label><textarea id="allowed-origins" placeholder="https://app.example.com"></textarea></div>
+            <div class="field"><label for="token-lifetime">客户端 token 有效天数</label><input id="token-lifetime" type="number" min="1" max="3650"></div>
+            <div class="field"><label for="max-upload-gib">单次上传上限（GiB）</label><input id="max-upload-gib" type="number" min="0.001" max="1024" step="0.1"></div>
+        </div>
+        <div class="security-checks">
+            <label><input id="enable-http" type="checkbox">启用本机 HTTP</label>
+            <label><input id="enable-https" type="checkbox">启用本机 HTTPS</label>
+            <label><input id="require-remote-https" type="checkbox">远程请求强制 HTTPS</label>
+            <label><input id="enable-rate-limit" type="checkbox">启用请求限流</label>
+        </div>
+        <div class="row">
+            <button id="save-network-security" class="primary">保存安全配置</button>
+            <button id="show-proxy-config" class="proxy-field">生成代理配置</button>
+            <span class="muted">网络监听、证书和防火墙变化需要重新安装或重启服务。</span>
+        </div>
+        <pre id="proxy-config" class="config-preview" hidden></pre>
     </section>
 
     <section class="grid access-grid">
@@ -486,14 +547,17 @@ public static class HtmlPages
 </div>
 
 <script>
-const urlParams = new URLSearchParams(location.search);
-const tokenFromUrl = urlParams.get('token');
+const hashParams = new URLSearchParams(location.hash.replace(/^#/, ''));
+const tokenFromUrl = hashParams.get('token');
 if (tokenFromUrl) {
-    localStorage.setItem('lan-admin-token', tokenFromUrl);
-    history.replaceState(null, '', '/admin');
+    sessionStorage.setItem('lan-admin-token', tokenFromUrl);
+    history.replaceState(null, '', location.pathname);
 }
+const legacyAdminToken = localStorage.getItem('lan-admin-token') || '';
+if (legacyAdminToken && !sessionStorage.getItem('lan-admin-token')) sessionStorage.setItem('lan-admin-token', legacyAdminToken);
+localStorage.removeItem('lan-admin-token');
 const state = {
-    token: tokenFromUrl || localStorage.getItem('lan-admin-token') || '',
+    token: tokenFromUrl || sessionStorage.getItem('lan-admin-token') || '',
     config: null,
     path: '/',
     files: [],
@@ -701,11 +765,70 @@ async function loadConfig(options = {}) {
     state.config = await api('/api/admin/config', { headers: headers() });
     $('server-name').value = state.config.serverName;
     $('device-info').textContent = `${state.config.serverId} | ${state.config.host}:${state.config.port} | 配置: ${state.config.configPath}`;
+    renderNetworkSecurity();
     renderRoots(selectedRootId);
     renderClients();
 
     if (options.refreshActivity) {
         await Promise.all([loadTempShares(), loadLogs(), loadPairRequests()]);
+    }
+}
+
+function lines(values) {
+    return (values || []).join('\n');
+}
+
+function parseLines(value) {
+    return (value || '').split(/\r?\n|,/).map(item => item.trim()).filter(Boolean);
+}
+
+function renderNetworkSecurity() {
+    const s = state.config.networkSecurity || {};
+    $('deployment-mode').value = s.deploymentMode || 'lan';
+    $('proxy-provider').value = s.reverseProxyProvider || 'caddy';
+    $('public-https-url').value = s.publicHttpsBaseUrl || '';
+    $('https-mode').value = s.httpsMode || 'selfsigned';
+    $('https-port').value = s.httpsPort || 5443;
+    $('pfx-path').value = s.pfxPath || '';
+    $('pfx-password').value = '';
+    $('clear-pfx-password').checked = false;
+    $('admin-access-mode').value = s.adminAccessMode || 'localonly';
+    $('trusted-admin-networks').value = lines(s.trustedAdminNetworks);
+    $('trusted-proxies').value = lines(s.trustedProxyAddresses || ['127.0.0.1', '::1']);
+    $('allowed-hosts').value = lines(s.allowedHosts);
+    $('allowed-origins').value = lines(s.allowedCorsOrigins);
+    $('token-lifetime').value = s.clientTokenLifetimeDays || 180;
+    $('max-upload-gib').value = ((s.maxUploadBytes || 10737418240) / 1073741824).toFixed(1);
+    $('enable-http').checked = s.enableHttp !== false;
+    $('enable-https').checked = s.enableHttps !== false;
+    $('require-remote-https').checked = s.requireHttpsForRemote !== false;
+    $('enable-rate-limit').checked = s.enableRateLimiting !== false;
+    syncNetworkSecurityFields();
+}
+
+function syncNetworkSecurityFields() {
+    const mode = $('deployment-mode').value;
+    const proxy = mode === 'reverseproxy';
+    const directCert = !proxy;
+    for (const element of document.querySelectorAll('.proxy-field')) element.hidden = !proxy;
+    for (const element of document.querySelectorAll('.direct-cert-field')) element.hidden = !directCert;
+    const showPfx = directCert && $('https-mode').value === 'pfx';
+    for (const element of document.querySelectorAll('.pfx-field')) element.hidden = !showPfx;
+    if (proxy) {
+        $('enable-http').checked = true;
+        $('enable-http').disabled = true;
+        $('admin-access-mode').value = 'localonly';
+        $('admin-access-mode').disabled = true;
+    } else {
+        $('enable-http').disabled = false;
+        $('admin-access-mode').disabled = false;
+    }
+    for (const element of document.querySelectorAll('.admin-network-field')) element.hidden = $('admin-access-mode').value !== 'trustednetworks';
+    if (mode !== 'lan') {
+        $('require-remote-https').checked = true;
+        $('require-remote-https').disabled = true;
+    } else {
+        $('require-remote-https').disabled = false;
     }
 }
 
@@ -747,11 +870,12 @@ function renderClients() {
         const tr = document.createElement('tr');
         const assignedCount = (c.rootPermissions || []).length;
         const scopeText = c.restrictToAssignedRoots ? `${assignedCount} 个` : '全部';
-        tr.innerHTML = `<td>${escapeHtml(c.clientName)}<br><span class="muted">${escapeHtml(c.clientId)}</span></td><td><select class="table-select" data-client-permission><option value="readonly">只读</option><option value="readwrite">读写</option></select></td><td>${scopeText}</td><td>${c.enabled ? '启用' : '禁用'}</td><td><div class="client-actions"><button data-roots>目录权限</button><button data-id="${escapeHtml(c.clientId)}">${c.enabled ? '禁用' : '启用'}</button><button class="danger" data-del="${escapeHtml(c.clientId)}">撤销</button></div></td>`;
+        tr.innerHTML = `<td>${escapeHtml(c.clientName)}<br><span class="muted">${escapeHtml(c.clientId)}<br>凭据至 ${fmtTime(c.tokenExpiresAt)}</span></td><td><select class="table-select" data-client-permission><option value="readonly">只读</option><option value="readwrite">读写</option></select></td><td>${scopeText}</td><td>${c.enabled ? '启用' : '禁用'}</td><td><div class="client-actions"><button data-roots>目录权限</button><button data-extend>延长凭据</button><button data-id="${escapeHtml(c.clientId)}">${c.enabled ? '禁用' : '启用'}</button><button class="danger" data-del="${escapeHtml(c.clientId)}">撤销</button></div></td>`;
         const permissionSelect = tr.querySelector('[data-client-permission]');
         permissionSelect.value = c.permission === 'readwrite' || c.permission === 'admin' ? 'readwrite' : 'readonly';
         permissionSelect.onchange = () => updateClient(c.clientId, { permission: permissionSelect.value }).catch(e => status(e.message, false));
         tr.querySelector('[data-roots]').onclick = () => editClientRootAccess(c.clientId);
+        tr.querySelector('[data-extend]').onclick = () => updateClient(c.clientId, { extendTokenLifetime: true }).then(() => status('客户端凭据有效期已延长。')).catch(e => status(e.message, false));
         tr.querySelector('[data-id]').onclick = () => updateClient(c.clientId, { enabled: !c.enabled }).catch(e => status(e.message, false));
         tr.querySelector('[data-del]').onclick = () => revokeClient(c.clientId);
         $('clients').appendChild(tr);
@@ -1085,7 +1209,6 @@ function openRootFolderPicker() {
     }
 
     const params = new URLSearchParams({
-        port: state.config?.port || '5000',
         token: state.token,
         name: $('root-name').value,
         permission: saveRootPermissionDefault($('root-permission').value),
@@ -1127,7 +1250,7 @@ function setupDropZone(id, onDrop) {
 
 $('save-token').onclick = async () => {
     state.token = $('token').value.trim();
-    localStorage.setItem('lan-admin-token', state.token);
+    sessionStorage.setItem('lan-admin-token', state.token);
     try {
         await loadConfig({ refreshActivity: true });
         await refreshFileManager('/');
@@ -1140,6 +1263,45 @@ $('save-device').onclick = async () => {
         await api('/api/admin/device', { method: 'POST', headers: headers(true), body: JSON.stringify({ serverName: $('server-name').value }) });
         await loadConfig();
         status('设备名称已保存。');
+    } catch (e) { status(e.message, false); }
+};
+
+$('deployment-mode').onchange = syncNetworkSecurityFields;
+$('https-mode').onchange = syncNetworkSecurityFields;
+$('admin-access-mode').onchange = syncNetworkSecurityFields;
+$('save-network-security').onclick = async () => {
+    try {
+        const body = {
+            deploymentMode: $('deployment-mode').value,
+            reverseProxyProvider: $('proxy-provider').value,
+            enableHttp: $('enable-http').checked,
+            enableHttps: $('enable-https').checked,
+            httpsPort: Number($('https-port').value || 5443),
+            httpsMode: $('https-mode').value,
+            pfxPath: $('pfx-path').value.trim(),
+            publicHttpsBaseUrl: $('public-https-url').value.trim(),
+            adminAccessMode: $('admin-access-mode').value,
+            trustedAdminNetworks: parseLines($('trusted-admin-networks').value),
+            trustedProxyAddresses: parseLines($('trusted-proxies').value),
+            allowedHosts: parseLines($('allowed-hosts').value),
+            allowedCorsOrigins: parseLines($('allowed-origins').value),
+            requireHttpsForRemote: $('require-remote-https').checked,
+            enableRateLimiting: $('enable-rate-limit').checked,
+            clientTokenLifetimeDays: Number($('token-lifetime').value || 180),
+            maxUploadBytes: Math.round(Number($('max-upload-gib').value || 10) * 1073741824)
+        };
+        if ($('clear-pfx-password').checked) body.pfxPassword = '';
+        else if ($('pfx-password').value) body.pfxPassword = $('pfx-password').value;
+        await api('/api/admin/network-security', { method: 'POST', headers: headers(true), body: JSON.stringify(body) });
+        await loadConfig();
+        status('网络与零信任配置已保存。请重新运行安装程序或重启服务使监听和防火墙设置生效。');
+    } catch (e) { status(e.message, false); }
+};
+$('show-proxy-config').onclick = async () => {
+    try {
+        const result = await api('/api/admin/network-security/proxy-config', { headers: headers() });
+        $('proxy-config').textContent = result.content;
+        $('proxy-config').hidden = false;
     } catch (e) { status(e.message, false); }
 };
 
