@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="QRCoder" Version="1.8.0" />
+    <InternalsVisibleTo Include="LanFileServer.Tests" />
+    <!-- 复用同一份协议和业务代码，桌面入口、DPAPI 与 GDI+ 仅由 Windows 工程编译。 -->
+    <Compile Include="../../*.cs"
+             Exclude="../../Program.cs;../../DesktopLauncher.cs;../../WindowsIntegration.cs;../../LocalSecretProtector.cs;../../WindowsThumbnail.cs"
+             Link="Shared/%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

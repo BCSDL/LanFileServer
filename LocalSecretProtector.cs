@@ -1,11 +1,17 @@
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using Microsoft.Extensions.Hosting.WindowsServices;
 
 namespace LanFileServer;
 
 /// <summary>使用 Windows DPAPI 保护只应由本机服务读取的配置秘密。</summary>
 public static class LocalSecretProtector
 {
+    internal static X509KeyStorageFlags ListenerKeyStorage => WindowsServiceHelpers.IsWindowsService()
+        ? X509KeyStorageFlags.MachineKeySet
+        : X509KeyStorageFlags.UserKeySet;
+
     private static readonly byte[] Entropy = Encoding.UTF8.GetBytes("LanFileServer.NetworkSecurity.v1");
 
     /// <summary>使用 LocalMachine 范围加密秘密，便于 Windows 服务重启后读取。</summary>

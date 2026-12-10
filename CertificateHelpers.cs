@@ -1,7 +1,6 @@
 using System.Net;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
-using Microsoft.Extensions.Hosting.WindowsServices;
 
 namespace LanFileServer;
 
@@ -31,9 +30,7 @@ public static class CertificateHelpers
     public static X509Certificate2? LoadHttpsCertificate(ServerStore store)
     {
         // Windows TLS 监听器需要可供 Schannel 打开的密钥。证书释放时清理本次导入的密钥。
-        return LoadHttpsCertificate(store, WindowsServiceHelpers.IsWindowsService()
-            ? X509KeyStorageFlags.MachineKeySet
-            : X509KeyStorageFlags.UserKeySet);
+        return LoadHttpsCertificate(store, LocalSecretProtector.ListenerKeyStorage);
     }
 
     private static X509Certificate2? LoadHttpsCertificate(ServerStore store, X509KeyStorageFlags flags)
@@ -96,8 +93,12 @@ public static class CertificateHelpers
             throw new FileNotFoundException("找不到配置的 HTTPS PFX 证书。", fullPath);
         }
 
-        return X509CertificateLoader.LoadPkcs12FromFile(fullPath, password, flags);
+        return X509CertificateLoader.LoadPkcs12FromFile(fullPath, password, CompatibleFlags(flags));
     }
+
+    // macOS 的 Keychain 不支持临时 PFX 密钥导入。
+    private static X509KeyStorageFlags CompatibleFlags(X509KeyStorageFlags flags) =>
+        OperatingSystem.IsMacOS() ? flags & ~X509KeyStorageFlags.EphemeralKeySet : flags;
 
     private static X509Certificate2 LoadOrCreateSelfSigned(string serverName, X509KeyStorageFlags flags)
     {
@@ -156,7 +157,7 @@ public static class CertificateHelpers
         return X509CertificateLoader.LoadPkcs12(
             certificate.Export(X509ContentType.Pkcs12),
             null,
-            X509KeyStorageFlags.EphemeralKeySet | X509KeyStorageFlags.Exportable);
+            CompatibleFlags(X509KeyStorageFlags.EphemeralKeySet | X509KeyStorageFlags.Exportable));
     }
 
     internal static HttpsCertificateInfo FromCertificate(X509Certificate2 certificate)

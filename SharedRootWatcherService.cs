@@ -78,7 +78,7 @@ public sealed class SharedRootWatcherService : BackgroundService
             foreach (var root in activeRoots.Values)
             {
                 if (_watchers.TryGetValue(root.Id, out var existing) &&
-                    string.Equals(existing.PhysicalPath, root.PhysicalPath, StringComparison.OrdinalIgnoreCase))
+                    string.Equals(existing.PhysicalPath, root.PhysicalPath, SharedRootSafety.Comparison))
                 {
                     existing.RootName = root.Name;
                     continue;
@@ -192,7 +192,7 @@ public sealed class SharedRootWatcherService : BackgroundService
     {
         private readonly object _sync = new();
         private readonly HashSet<string> _changes = new(StringComparer.OrdinalIgnoreCase);
-        private readonly HashSet<string> _paths = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _paths = new(SharedRootSafety.Comparer);
 
         public PendingRootChange(string rootId, string rootName)
         {

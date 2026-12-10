@@ -118,6 +118,7 @@ public static class LanFileServerEndpoints
             return Results.Ok(new
             {
                 scheme = "lan-file-access",
+                capabilities = new { thumbnails = PreviewHelpers.SupportsThumbnails },
                 version = config.Version,
                 deviceId = config.ServerId,
                 deviceName = config.ServerName,
@@ -157,6 +158,8 @@ public static class LanFileServerEndpoints
                 config.Port,
                 host,
                 configPath = store.ConfigPath,
+                desktopIntegration = AppPaths.DesktopIntegration,
+                windowsPaths = OperatingSystem.IsWindows(),
                 discoveryPort = DiscoveryBroadcastService.BroadcastPort,
                 networkSecurity = SafeNetworkSecurity(config.NetworkSecurity),
                 http = network.http,
@@ -465,6 +468,10 @@ public static class LanFileServerEndpoints
                 return Results.Unauthorized();
             }
 
+            if (!AppPaths.DesktopIntegration)
+            {
+                return Results.Ok(new { note = "请通过系统服务管理器或容器配置自动启动。", command = "" });
+            }
             string exe = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "LanFileServer.exe");
             return Results.Ok(new
             {
@@ -714,6 +721,10 @@ public static class LanFileServerEndpoints
                 return Results.NotFound("文件不存在");
             }
 
+            if (!PreviewHelpers.SupportsThumbnails)
+            {
+                return Results.StatusCode(StatusCodes.Status501NotImplemented);
+            }
             try
             {
                 return Results.File(PreviewHelpers.CreateThumbnail(fullPath, size), "image/jpeg");
@@ -760,7 +771,7 @@ public static class LanFileServerEndpoints
             Directory.CreateDirectory(targetFolder);
 
             var saved = new List<string>();
-            var destinations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var destinations = new HashSet<string>(OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
             foreach (var file in form.Files)
             {
                 string safeName = SafeUploadRelativePath(file.FileName);
@@ -908,7 +919,7 @@ public static class LanFileServerEndpoints
                 return Results.BadRequest("新名称与当前名称相同");
             }
 
-            if (!string.Equals(sourcePath, targetPath, StringComparison.OrdinalIgnoreCase) &&
+            if (!string.Equals(sourcePath, targetPath, SharedRootSafety.Comparison) &&
                 (File.Exists(targetPath) || Directory.Exists(targetPath)))
             {
                 return Results.Conflict("同名文件或文件夹已经存在");
@@ -1258,7 +1269,7 @@ public static class LanFileServerEndpoints
             }
 
             paths = paths
-                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Distinct(SharedRootSafety.Comparer)
                 .ToList();
 
             if (paths.Count == 0)
@@ -1365,7 +1376,7 @@ public static class LanFileServerEndpoints
 
             var item = share.Items.FirstOrDefault(x =>
                 string.Equals(x.RootId, rootId, StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(FileAccessHelpers.NormalizeRelativePath(x.Path), FileAccessHelpers.NormalizeRelativePath(path), StringComparison.OrdinalIgnoreCase));
+                string.Equals(FileAccessHelpers.NormalizeRelativePath(x.Path), FileAccessHelpers.NormalizeRelativePath(path), SharedRootSafety.Comparison));
 
             if (item == null)
             {
@@ -1378,7 +1389,7 @@ public static class LanFileServerEndpoints
             if (!string.IsNullOrWhiteSpace(item.PhysicalPath))
             {
                 fullPath = item.PhysicalPath;
-                if (FileAccessHelpers.PathTraversesReparsePoint(fullPath) || FileAccessHelpers.IsUploadStage(fullPath))
+                if (SharedRootSafety.IsBlockedDirectPath(fullPath) || FileAccessHelpers.PathTraversesReparsePoint(fullPath) || FileAccessHelpers.IsUploadStage(fullPath))
                 {
                     return Results.NotFound("所选项目已不可用");
                 }
@@ -1912,7 +1923,7 @@ public static class LanFileServerEndpoints
                 }
                 path = FileAccessHelpers.SafePath(root.PhysicalPath, item.Path);
             }
-            if (!zip.Add(path, item.Path, root))
+            if ((root == null && SharedRootSafety.IsBlockedDirectPath(path)) || !zip.Add(path, item.Path, root))
             {
                 return Results.NotFound("所选项目已不可用，请重新选择");
             }

@@ -1,0 +1,6 @@
+**
+!*.cs
+!src/
+!src/LanFileServer.Server/
+!src/LanFileServer.Server/*.cs
+!src/LanFileServer.Server/*.csproj

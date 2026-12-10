@@ -5,6 +5,13 @@ namespace LanFileServer;
 /// </summary>
 public static class AppPaths
 {
+#if WINDOWS
+    internal static bool DesktopIntegration => true;
+#else
+    internal static bool DesktopIntegration => false;
+#endif
+    internal static string AdministratorName => DesktopIntegration ? "Windows 管理员" : "服务端管理员";
+
     /// <summary>Windows 服务注册时使用的服务名。</summary>
     public const string ServiceName = "LanFileServer";
 
@@ -29,6 +36,9 @@ public static class AppPaths
         get
         {
             string? overrideDir = Environment.GetEnvironmentVariable("LANFILESERVER_CONFIG_DIR");
+#if !WINDOWS
+            return PortableState.DirectoryPath(overrideDir);
+#else
             if (!string.IsNullOrWhiteSpace(overrideDir))
             {
                 Directory.CreateDirectory(overrideDir);
@@ -47,6 +57,7 @@ public static class AppPaths
                 Directory.CreateDirectory(fallback);
                 return fallback;
             }
+#endif
         }
     }
 

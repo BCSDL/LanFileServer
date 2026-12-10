@@ -177,7 +177,7 @@ public sealed class ServerStore
                     IsAuthenticated = true,
                     IsAdmin = true,
                     ActorId = "admin",
-                    ActorName = "Windows 管理员",
+                    ActorName = AppPaths.AdministratorName,
                     Permission = Permissions.Admin
                 };
             }
@@ -789,7 +789,7 @@ public sealed class ServerStore
         var items = request.Items
             .Where(x => !string.IsNullOrWhiteSpace(x.RootId))
             .Select(x => new FileSelection { RootId = x.RootId.Trim(), Path = x.Path?.Trim() ?? "" })
-            .DistinctBy(x => $"{x.RootId}:{x.Path}", StringComparer.OrdinalIgnoreCase)
+            .DistinctBy(x => $"{x.RootId}:{x.Path}", SharedRootSafety.Comparer)
             .ToList();
 
         if (items.Count == 0)
@@ -807,7 +807,7 @@ public sealed class ServerStore
             Key = SecurityHelpers.NewToken(18),
             Items = items,
             CreatorId = creator?.ActorId ?? "admin",
-            CreatorName = creator?.ActorName ?? "Windows 管理员",
+            CreatorName = creator?.ActorName ?? AppPaths.AdministratorName,
             CreatedAt = DateTime.UtcNow,
             ExpiresAt = DateTime.UtcNow.AddMinutes(ttl),
             MaxDownloads = NormalizeMaxDownloads(request.MaxDownloads, items.Count)
@@ -834,9 +834,13 @@ public sealed class ServerStore
         var fullPaths = physicalPaths
             .Where(path => !string.IsNullOrWhiteSpace(path))
             .Select(SharedRootSafety.NormalizePhysicalPath)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Distinct(SharedRootSafety.Comparer)
             .ToList();
 
+        if (fullPaths.Any(SharedRootSafety.IsBlockedDirectPath))
+        {
+            throw new InvalidOperationException("所选项目包含系统目录或服务端配置。");
+        }
         if (fullPaths.Count == 0)
         {
             throw new InvalidOperationException("临时分享至少需要选择一个文件或文件夹");
@@ -853,7 +857,7 @@ public sealed class ServerStore
             Name = string.IsNullOrWhiteSpace(displayName) ? "临时分享" : displayName,
             Key = SecurityHelpers.NewToken(18),
             CreatorId = creator?.ActorId ?? "admin",
-            CreatorName = creator?.ActorName ?? "Windows 管理员",
+            CreatorName = creator?.ActorName ?? AppPaths.AdministratorName,
             CreatedAt = DateTime.UtcNow,
             ExpiresAt = DateTime.UtcNow.AddMinutes(ttl),
             MaxDownloads = NormalizeMaxDownloads(maxDownloads, fullPaths.Count),
@@ -1109,11 +1113,16 @@ public sealed class ServerStore
             config.AdminTokenHash = SecurityHelpers.Sha256(adminToken);
             config.AdminToken = "";
         }
-        else if (string.IsNullOrWhiteSpace(config.AdminTokenHash))
+        else
         {
             string adminToken = LocalSecretProtector.Unprotect(config.ProtectedAdminToken) ??
                 throw new InvalidOperationException("无法读取本机管理员密钥");
-            config.AdminTokenHash = SecurityHelpers.Sha256(adminToken);
+            string hash = SecurityHelpers.Sha256(adminToken);
+            if (!string.IsNullOrWhiteSpace(config.AdminTokenHash) && !SecurityHelpers.FixedTimeEquals(config.AdminTokenHash, hash))
+            {
+                throw new InvalidDataException("管理员密钥与配置不匹配，请恢复同一实例的配置。");
+            }
+            config.AdminTokenHash = hash;
         }
 
         if (config.Port <= 0)
@@ -1448,11 +1457,11 @@ public sealed class ServerStore
         {
             string normalizedLeft = NormalizeRootPath(left);
             string normalizedRight = NormalizeRootPath(right);
-            return string.Equals(normalizedLeft, normalizedRight, StringComparison.OrdinalIgnoreCase);
+            return string.Equals(normalizedLeft, normalizedRight, SharedRootSafety.Comparison);
         }
         catch
         {
-            return string.Equals(left.Trim(), right.Trim(), StringComparison.OrdinalIgnoreCase);
+            return string.Equals(left.Trim(), right.Trim(), SharedRootSafety.Comparison);
         }
     }
 

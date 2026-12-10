@@ -104,9 +104,15 @@ public sealed class DiscoveryBroadcastService : BackgroundService
 /// </summary>
 public static class NetworkHelpers
 {
+    internal static bool LocalOnly { get; set; }
+
     /// <summary>Returns the best available local IPv4 address, falling back to loopback when unavailable.</summary>
     public static string GetLocalIPv4()
     {
+        if (LocalOnly)
+        {
+            return IPAddress.Loopback.ToString();
+        }
         try
         {
             using Socket socket = new(AddressFamily.InterNetwork, SocketType.Dgram, 0);

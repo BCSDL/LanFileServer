@@ -78,7 +78,7 @@ internal sealed class ZipDownload(CancellationToken cancellation)
     private async Task WriteArchiveAsync(ArchiveOutput output)
     {
         cancellation.ThrowIfCancellationRequested();
-        var added = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var added = new HashSet<string>(SharedRootSafety.Comparer);
         await using var archive = await ZipArchive.CreateAsync(output, ZipArchiveMode.Create, true, null, cancellation);
         foreach (var (path, name, directory) in _sources)
         {

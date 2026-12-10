@@ -556,7 +556,7 @@ public sealed partial class CoreBehaviorTests
 
         try
         {
-            Directory.CreateDirectory(configDirectory);
+            CreatePrivateDirectory(configDirectory);
             Directory.CreateDirectory(dataDirectory);
             Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", configDirectory);
             var config = new ServerConfig
@@ -703,7 +703,7 @@ public sealed partial class CoreBehaviorTests
     [Fact]
     public void ServerStore_CreateDirectTempShareAllowsDriveRoot()
     {
-        if (!OperatingSystem.IsWindows())
+        if (!AppPaths.DesktopIntegration)
         {
             return;
         }
@@ -1157,7 +1157,7 @@ public sealed partial class CoreBehaviorTests
         string? previousOverride = Environment.GetEnvironmentVariable("LANFILESERVER_CONFIG_DIR");
         try
         {
-            Directory.CreateDirectory(tempDirectory);
+            CreatePrivateDirectory(tempDirectory);
             Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", tempDirectory);
             const string token = "expired-client-token";
             var config = new ServerConfig
@@ -1203,10 +1203,23 @@ public sealed partial class CoreBehaviorTests
     [Fact]
     public void LocalSecretProtector_RoundTripsMachineProtectedValue()
     {
+        using var temp = new TransferDirectory();
         string protectedValue = LocalSecretProtector.Protect("certificate-password");
 
         Assert.NotEqual("certificate-password", protectedValue);
         Assert.Equal("certificate-password", LocalSecretProtector.Unprotect(protectedValue));
+    }
+
+    private static void CreatePrivateDirectory(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(path);
+        }
+        else
+        {
+            Directory.CreateDirectory(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
     }
 
     [Fact]

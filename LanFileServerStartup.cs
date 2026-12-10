@@ -1,19 +1,35 @@
 namespace LanFileServer;
 
 /// <summary>
-/// 配置 Windows 服务、依赖注入、CORS 和 Kestrel 监听端口。
+/// 为桌面服务与无桌面服务配置相同的依赖、网络策略和 HTTP 接口。
 /// </summary>
 public static class LanFileServerStartup
 {
+    /// <summary>装配两种宿主共用的请求管道，确保认证、路由与代理策略一致。</summary>
+    public static WebApplication BuildLanFileServer(this WebApplicationBuilder builder, ServerStore store, bool localOnly = false)
+    {
+        builder.ConfigureLanFileServer(store, localOnly);
+        var app = builder.Build();
+        app.UseForwardedHeaders();
+        app.UseRouting();
+        app.UseDeploymentSecurity(store);
+        app.UseCors(LanFileServerEndpoints.CorsPolicyName);
+        app.LogStartupInfo(store, localOnly);
+        app.MapLanFileServerEndpoints();
+        return app;
+    }
+
     /// <summary>
     /// 注册 LanFileServer 后端运行所需的服务和主机设置。
     /// </summary>
-    public static WebApplicationBuilder ConfigureLanFileServer(this WebApplicationBuilder builder, ServerStore store)
+    public static WebApplicationBuilder ConfigureLanFileServer(this WebApplicationBuilder builder, ServerStore store, bool localOnly = false)
     {
-        builder.Host.UseWindowsService();
         builder.Services.AddSingleton(store);
         builder.Services.AddSingleton<ServerEventHub>();
-        builder.Services.AddHostedService<DiscoveryBroadcastService>();
+        if (!localOnly)
+        {
+            builder.Services.AddHostedService<DiscoveryBroadcastService>();
+        }
         builder.Services.AddHostedService<SharedRootWatcherService>();
         builder.Services.AddDeploymentSecurity(store);
         builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(options =>
@@ -33,7 +49,14 @@ public static class LanFileServerStartup
             }
             else if (store.IsHttpEnabled)
             {
-                kestrel.ListenAnyIP(store.Port);
+                if (localOnly)
+                {
+                    kestrel.Listen(System.Net.IPAddress.Loopback, store.Port);
+                }
+                else
+                {
+                    kestrel.ListenAnyIP(store.Port);
+                }
             }
 
             if (store.IsHttpsEnabled && security.DeploymentMode != DeploymentModes.ReverseProxy)
@@ -42,7 +65,14 @@ public static class LanFileServerStartup
                 if (certificate != null)
                 {
                     store.ListenerCertificate = CertificateHelpers.FromCertificate(certificate);
-                    kestrel.ListenAnyIP(store.HttpsPort, options => options.UseHttps(certificate));
+                    if (localOnly)
+                    {
+                        kestrel.Listen(System.Net.IPAddress.Loopback, store.HttpsPort, options => options.UseHttps(certificate));
+                    }
+                    else
+                    {
+                        kestrel.ListenAnyIP(store.HttpsPort, options => options.UseHttps(certificate));
+                    }
                 }
             }
         });
@@ -53,16 +83,20 @@ public static class LanFileServerStartup
     /// <summary>
     /// 输出启动信息，方便本地用户找到配置文件、管理页面和 HTTPS 指纹。
     /// </summary>
-    public static WebApplication LogStartupInfo(this WebApplication app, ServerStore store)
+    public static WebApplication LogStartupInfo(this WebApplication app, ServerStore store, bool localOnly = false)
     {
         Console.WriteLine($"[LanFileServer] 配置文件: {store.ConfigPath}");
         Console.WriteLine("[LanFileServer] 管理页面仅按配置的管理网络边界开放");
-        Console.WriteLine($"[LanFileServer] 本机管理页面: http://127.0.0.1:{store.Port}/admin");
+        string adminUrl = store.IsHttpEnabled || store.NetworkSecuritySnapshot().DeploymentMode != DeploymentModes.Lan
+            ? $"http://127.0.0.1:{store.Port}/admin"
+            : $"https://localhost:{store.HttpsPort}/admin";
+        Console.WriteLine($"[LanFileServer] 本机管理页面: {adminUrl}");
         if (store.IsHttpsEnabled &&
             store.Snapshot().NetworkSecurity.DeploymentMode != DeploymentModes.ReverseProxy)
         {
-            var certificate = CertificateHelpers.GetHttpsCertificateInfo(store);
-            Console.WriteLine($"[LanFileServer] App HTTPS: https://{NetworkHelpers.GetLocalIPv4()}:{store.HttpsPort}");
+            var certificate = store.ListenerCertificate ?? CertificateHelpers.GetHttpsCertificateInfo(store);
+            string host = localOnly ? "127.0.0.1" : NetworkHelpers.GetLocalIPv4();
+            Console.WriteLine($"[LanFileServer] App HTTPS: https://{host}:{store.HttpsPort}");
             Console.WriteLine($"[LanFileServer] HTTPS 证书指纹: {certificate.FingerprintSha256}");
         }
 

@@ -1,0 +1,22 @@
+services:
+  server:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:mode=1777
+    volumes:
+      - state:/state
+      - type: bind
+        source: ${LFS_REPORTS_DIR:?Set LFS_REPORTS_DIR to an existing reports directory}
+        target: /srv/reports
+        read_only: true
+        bind:
+          create_host_path: false
+volumes:
+  state:

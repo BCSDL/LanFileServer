@@ -94,6 +94,7 @@ try {
     Copy-RequiredItem (Join-Path $repoRoot "CHANGELOG.md") $installStage
     New-Item -ItemType Directory -Path (Join-Path $installStage "docs") -Force | Out-Null
     Copy-RequiredItem (Join-Path $repoRoot "docs\PUBLIC_DEPLOYMENT.md") (Join-Path $installStage "docs")
+    Copy-RequiredItem (Join-Path $repoRoot "docs\PORTABLE_SERVER.md") (Join-Path $installStage "docs")
     Compress-Archive -Path (Join-Path $installStage "*") -DestinationPath $InstallZip -Force
 
     Step "Create development package"
@@ -101,6 +102,7 @@ try {
         ".editorconfig",
         ".gitattributes",
         ".gitignore",
+        ".dockerignore",
         "appsettings.Development.json",
         "appsettings.json",
         "AccessPolicy.cs",
@@ -133,6 +135,7 @@ try {
         "SharedRootSafety.cs",
         "SharedRootWatcherService.cs",
         "WindowsIntegration.cs",
+        "WindowsThumbnail.cs",
         "ZipDownload.cs"
     )
 
@@ -142,6 +145,20 @@ try {
 
     foreach ($directory in @(".github", "docs", "installer", "Properties", "scripts")) {
         Copy-OptionalItem (Join-Path $repoRoot $directory) (Join-Path $devStage $directory)
+    }
+
+    $portableFiles = @(
+        "src/LanFileServer.Server/LanFileServer.Server.csproj",
+        "src/LanFileServer.Server/Program.cs",
+        "src/LanFileServer.Server/PortableState.cs",
+        "src/LanFileServer.Server/PortableThumbnail.cs",
+        "docker/Dockerfile",
+        "docker/compose.yaml"
+    )
+    foreach ($relative in $portableFiles) {
+        $target = Join-Path $devStage $relative
+        New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
+        Copy-RequiredItem (Join-Path $repoRoot $relative) $target
     }
 
     $testStage = Join-Path $devStage "LanFileServer.Tests"
@@ -167,7 +184,7 @@ try {
         if (-not ($devEntries -contains "scripts/New-Packages.ps1")) {
             throw "Development package is missing scripts/New-Packages.ps1"
         }
-        foreach ($requiredSource in $devRootFiles + @("LanFileServer.Tests/TransferTests.cs", "LanFileServer.Tests/CoreBehaviorTests.cs", "docs/PUBLIC_DEPLOYMENT.md", ".github/workflows/ci.yml")) {
+        foreach ($requiredSource in $devRootFiles + $portableFiles + @("LanFileServer.Tests/TransferTests.cs", "LanFileServer.Tests/CoreBehaviorTests.cs", "docs/PUBLIC_DEPLOYMENT.md", "docs/PORTABLE_SERVER.md", ".github/workflows/ci.yml")) {
             if (-not ($devEntries -contains $requiredSource)) {
                 throw "Development package is missing $requiredSource"
             }

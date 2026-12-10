@@ -13,6 +13,8 @@ LanFileServer-Dev.zip
 
 # Local configuration and secrets
 lanfileserver.config.json
+key-*.xml
+instance.lock
 *.pfx
 *.p12
 *.pem

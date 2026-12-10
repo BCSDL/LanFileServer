@@ -15,16 +15,7 @@ var options = new WebApplicationOptions
 };
 
 var builder = WebApplication.CreateBuilder(options);
+builder.Host.UseWindowsService();
 var store = new ServerStore(builder.Environment.ContentRootPath);
 
-builder.ConfigureLanFileServer(store);
-
-var app = builder.Build();
-
-app.UseForwardedHeaders();
-app.UseRouting();
-app.UseDeploymentSecurity(store);
-app.UseCors(LanFileServerEndpoints.CorsPolicyName);
-app.LogStartupInfo(store);
-app.MapLanFileServerEndpoints();
-app.Run();
+builder.BuildLanFileServer(store).Run();

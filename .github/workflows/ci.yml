@@ -16,8 +16,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: 10.0.x
 
@@ -30,7 +30,7 @@ jobs:
         run: ./scripts/New-Packages.ps1
 
       - name: Upload verified packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: LanFileServer-win-x64
           if-no-files-found: error
@@ -38,3 +38,63 @@ jobs:
           path: |
             LanFileServer-Install.zip
             LanFileServer-Dev.zip
+
+  portable:
+    name: Portable server on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - name: Use the physical temporary path on macOS
+        if: runner.os == 'macOS'
+        run: |
+          echo "TMPDIR=$(cd "$TMPDIR" && pwd -P)/" >> "$GITHUB_ENV"
+      - name: Test portable host, pairing and transfers
+        run: dotnet test LanFileServer.Tests/LanFileServer.Tests.csproj -c Release -p:PortableServer=true
+      - name: Check portable formatting
+        run: dotnet format src/LanFileServer.Server/LanFileServer.Server.csproj --verify-no-changes --no-restore
+      - name: Publish platform binaries
+        shell: pwsh
+        run: |
+          $platform = @{ Linux = 'linux'; macOS = 'osx'; Windows = 'win' }[$env:RUNNER_OS]
+          foreach ($arch in 'x64','arm64') {
+            $rid = "$platform-$arch"
+            dotnet publish src/LanFileServer.Server/LanFileServer.Server.csproj -c Release -r $rid --self-contained true -o "out/$rid"
+            if ($LASTEXITCODE) { throw "Publish failed: $rid" }
+            Copy-Item docs/PORTABLE_SERVER.md "out/$rid/"
+            tar -czf "LanFileServer-Server-$rid.tar.gz" -C "out/$rid" .
+            if ($LASTEXITCODE) { throw "Archive failed: $rid" }
+          }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: LanFileServer-Server-${{ runner.os }}
+          path: LanFileServer-Server-*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  container:
+    name: Verify Linux container
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      LFS_REPORTS_DIR: ${{ github.workspace }}/reports
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build and start in loopback mode
+        run: |
+          mkdir "$LFS_REPORTS_DIR"
+          docker compose -f docker/compose.yaml up -d --build
+          curl --fail --retry 15 --retry-delay 2 --retry-connrefused http://127.0.0.1:5000/api/ping
+      - name: Show logs on failure
+        if: failure()
+        run: docker compose -f docker/compose.yaml logs
+      - name: Stop test server
+        if: always()
+        run: docker compose -f docker/compose.yaml down

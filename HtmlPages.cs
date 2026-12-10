@@ -30,7 +30,7 @@ public static class HtmlPages
 <body>
     <main>
         <h1>局域网安全文件访问服务</h1>
-        <p>这是 Windows 服务端。普通用户可以通过临时分享二维码访问结果文件；已配对客户端可以通过专属 token 浏览、缓存或下载授权目录。</p>
+        <p>普通用户可以通过临时分享二维码访问结果文件；已配对客户端可以浏览、缓存或下载授权目录中的文件。</p>
         <div class="panel">
             <p><a href="/admin">进入本地管理程序</a></p>
             <p>客户端发现接口：<code>/api/device</code></p>
@@ -338,7 +338,7 @@ public static class HtmlPages
             <div class="field"><label for="deployment-mode">部署模式</label><select id="deployment-mode"><option value="lan">局域网</option><option value="publicdirect">公网直连</option><option value="reverseproxy">反向代理</option></select></div>
             <div class="field proxy-field"><label for="proxy-provider">反向代理</label><select id="proxy-provider"><option value="caddy">Caddy</option><option value="iis">IIS</option><option value="nginx">Nginx</option><option value="custom">自定义代理</option></select></div>
             <div class="field"><label for="public-https-url">HTTPS 公网基础地址</label><input id="public-https-url" placeholder="https://files.example.com"></div>
-            <div class="field direct-cert-field"><label for="https-mode">本机 HTTPS 证书</label><select id="https-mode"><option value="selfsigned">Windows 自签名</option><option value="pfx">PFX 正式证书</option><option value="disabled">关闭本机 HTTPS</option></select></div>
+            <div class="field direct-cert-field"><label for="https-mode">本机 HTTPS 证书</label><select id="https-mode"><option value="selfsigned">本机自签名</option><option value="pfx">PFX 正式证书</option><option value="disabled">关闭本机 HTTPS</option></select></div>
             <div class="field direct-cert-field"><label for="https-port">本机 HTTPS 端口</label><input id="https-port" type="number" min="1" max="65535"></div>
             <div class="field pfx-field"><label for="pfx-path">PFX 证书路径</label><input id="pfx-path" placeholder="C:\Certificates\server.pfx"></div>
             <div class="field pfx-field"><label for="pfx-password">PFX 密码（留空保持不变）</label><input id="pfx-password" type="password" autocomplete="new-password"></div>
@@ -375,10 +375,10 @@ public static class HtmlPages
                     <option value="readonly">只读</option>
                     <option value="readwrite">读写</option>
                 </select>
-                <button id="pick-root-folder">选择文件夹</button>
+                <button id="pick-root-folder" hidden>选择文件夹</button>
                 <button id="add-root" class="primary">添加路径</button>
             </div>
-            <div id="root-drop" class="drop-zone">点击这里选择权限和文件夹，或拖入/粘贴包含绝对路径的文字。</div>
+            <div id="root-drop" class="drop-zone" hidden>点击这里选择权限和文件夹，或拖入/粘贴包含绝对路径的文字。</div>
             <div class="table-wrap">
                 <table>
                     <thead><tr><th style="width:22%">名称</th><th>路径</th><th style="width:100px">权限</th><th style="width:130px">操作</th></tr></thead>
@@ -763,6 +763,13 @@ function selectedItems() {
 async function loadConfig(options = {}) {
     const selectedRootId = options.selectedRootId || rootId();
     state.config = await api('/api/admin/config', { headers: headers() });
+    const picker = state.config.desktopIntegration && ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+    $('pick-root-folder').hidden = !picker;
+    $('root-drop').hidden = !picker;
+    if (!state.config.windowsPaths) {
+        $('root-path').placeholder = '例如 /srv/reports';
+        $('pfx-path').placeholder = '/certificates/server.pfx';
+    }
     $('server-name').value = state.config.serverName;
     $('device-info').textContent = `${state.config.serverId} | ${state.config.host}:${state.config.port} | 配置: ${state.config.configPath}`;
     renderNetworkSecurity();
@@ -1203,6 +1210,7 @@ async function uploadFiles(files) {
 }
 
 function openRootFolderPicker() {
+    if ($('pick-root-folder').hidden) return;
     if (!state.token) {
         status('请先保存管理密钥。', false);
         return;

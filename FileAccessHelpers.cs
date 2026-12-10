@@ -37,8 +37,8 @@ public static class FileAccessHelpers
             .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         string fullPath = Path.GetFullPath(Path.Combine(rootFullPath, normalizedRelative));
 
-        if (!fullPath.Equals(rootFullPath, StringComparison.OrdinalIgnoreCase) &&
-            !fullPath.StartsWith(rootFullPath + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        if (!fullPath.Equals(rootFullPath, SharedRootSafety.Comparison) &&
+            !fullPath.StartsWith(rootFullPath + Path.DirectorySeparatorChar, SharedRootSafety.Comparison))
         {
             throw new UnauthorizedAccessException("非法路径");
         }
@@ -145,6 +145,7 @@ public static class FileAccessHelpers
         return !string.IsNullOrWhiteSpace(normalizedName) &&
                normalizedName is not "." and not ".." &&
                !normalizedName.EndsWith('.') &&
+               !normalizedName.Contains('\\') &&
                normalizedName.IndexOfAny(Path.GetInvalidFileNameChars()) < 0 &&
                string.Equals(normalizedName, Path.GetFileName(normalizedName), StringComparison.Ordinal);
     }
@@ -188,7 +189,7 @@ public static class FileAccessHelpers
                 RootId = x.RootId.Trim(),
                 Path = NormalizeRelativePath(x.Path)
             })
-            .DistinctBy(x => $"{x.RootId}:{x.Path}", StringComparer.OrdinalIgnoreCase)
+            .DistinctBy(x => $"{x.RootId}:{x.Path}", SharedRootSafety.Comparer)
             .ToList();
     }
 

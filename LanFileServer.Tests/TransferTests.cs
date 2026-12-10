@@ -12,6 +12,160 @@ namespace LanFileServer.Tests;
 public sealed partial class CoreBehaviorTests
 {
     [Fact]
+    public async Task PairingAndSharedDirectory_SurviveStoreRestart()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var root = store.AddRoot(new AddRootRequest { Path = temp.Data, Name = "reports", Permission = Permissions.ReadOnly });
+        temp.Create("result 01.txt", "saved");
+        string admin = store.AdminToken;
+        string clientToken;
+        string fingerprint;
+        await using (var app = await StartLoopbackAsync(store))
+        {
+            using var http = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
+            http.DefaultRequestHeaders.Authorization = new("Bearer", admin);
+            using var start = await http.PostAsync("/api/admin/pairing/start", null);
+            start.EnsureSuccessStatusCode();
+            var ticket = await start.Content.ReadFromJsonAsync<System.Text.Json.JsonElement>();
+            Assert.StartsWith("data:image/png;base64,", ticket.GetProperty("qrDataUrl").GetString());
+            fingerprint = ticket.GetProperty("payload").GetProperty("certificateFingerprint").GetString()!;
+            Assert.Equal(64, fingerprint.Length);
+            http.DefaultRequestHeaders.Authorization = null;
+            using var pending = await http.PostAsJsonAsync("/api/pair/request", new
+            {
+                clientId = "portable-test",
+                clientName = "test",
+                pairCode = ticket.GetProperty("pairCode").GetString()
+            });
+            pending.EnsureSuccessStatusCode();
+            var id = (await pending.Content.ReadFromJsonAsync<System.Text.Json.JsonElement>()).GetProperty("requestId").GetString();
+            http.DefaultRequestHeaders.Authorization = new("Bearer", admin);
+            using var approve = await http.PostAsJsonAsync($"/api/admin/pairing/requests/{id}/approve", new { permission = "readonly" });
+            approve.EnsureSuccessStatusCode();
+            http.DefaultRequestHeaders.Authorization = null;
+            var status = await http.GetFromJsonAsync<System.Text.Json.JsonElement>($"/api/pair/status?requestId={id}");
+            clientToken = status.GetProperty("token").GetString()!;
+        }
+
+        var restarted = new ServerStore(AppContext.BaseDirectory);
+        Assert.Equal(admin, restarted.AdminToken);
+        Assert.Equal(fingerprint, CertificateHelpers.GetHttpsCertificateInfo(restarted).FingerprintSha256);
+        await using var next = await StartLoopbackAsync(restarted);
+        using var client = new HttpClient { BaseAddress = new Uri(next.Urls.Single()) };
+        client.DefaultRequestHeaders.Authorization = new("Bearer", clientToken);
+        var files = await client.GetFromJsonAsync<FileItem[]>($"/api/files?rootId={root.Id}");
+        var file = Assert.Single(files!);
+        Assert.Equal("result 01.txt", file.Name);
+        Assert.Equal(Permissions.ReadOnly, file.Permission);
+    }
+
+    [Fact]
+    public void Paths_RespectCaseAndKeepConfigurationOutsideShares()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var selected = FileAccessHelpers.NormalizeSelections([
+            new FileSelection { RootId = "r", Path = "/Report.txt" },
+            new FileSelection { RootId = "r", Path = "/report.txt" }
+        ]);
+        Assert.Equal(OperatingSystem.IsWindows() ? 1 : 2, selected.Count);
+        if (OperatingSystem.IsLinux())
+        {
+            var first = store.AddRoot(new AddRootRequest { Path = Path.Combine(temp.Data, "A") });
+            var second = store.AddRoot(new AddRootRequest { Path = Path.Combine(temp.Data, "a") });
+            Assert.NotEqual(first.Id, second.Id);
+            Assert.True(SharedRootSafety.IsProtectedSharedRoot("/etc"));
+            Assert.True(SharedRootSafety.IsProtectedSharedRoot("/proc"));
+        }
+        if (!AppPaths.DesktopIntegration)
+        {
+            Assert.Throws<InvalidOperationException>(() => store.AddRoot(new AddRootRequest { Path = AppPaths.ConfigDirectory }));
+            Assert.Throws<InvalidOperationException>(() => store.CreateTempShareForPath(store.ConfigPath, null, 10));
+            Assert.Throws<InvalidOperationException>(() => store.AddRoot(new AddRootRequest { Path = Path.GetDirectoryName(AppPaths.ConfigDirectory)! }));
+        }
+    }
+
+#if !WINDOWS
+    [Fact]
+    public async Task PortableProcess_StartsOnLoopbackWithTheAdvertisedCertificate()
+    {
+        using var temp = new TransferDirectory();
+        var config = new ServerStore(AppContext.BaseDirectory).Snapshot();
+        using (var httpSocket = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0))
+        using (var httpsSocket = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0))
+        {
+            httpSocket.Start();
+            httpsSocket.Start();
+            config.Port = ((IPEndPoint)httpSocket.LocalEndpoint).Port;
+            config.NetworkSecurity.HttpsPort = ((IPEndPoint)httpsSocket.LocalEndpoint).Port;
+        }
+        await File.WriteAllTextAsync(AppPaths.ConfigPath, System.Text.Json.JsonSerializer.Serialize(config));
+        var start = new System.Diagnostics.ProcessStartInfo("dotnet")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            ArgumentList = { Path.Combine(AppContext.BaseDirectory, "LanFileServer.Server.dll"), "--local-only" }
+        };
+        using var server = System.Diagnostics.Process.Start(start)!;
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{config.Port}") };
+            while (true)
+            {
+                Assert.False(server.HasExited, "Portable server exited during startup");
+                try
+                {
+                    using var ping = await http.GetAsync("/api/ping", timeout.Token);
+                    ping.EnsureSuccessStatusCode();
+                    break;
+                }
+                catch (HttpRequestException ex) when (ex.InnerException is System.Net.Sockets.SocketException)
+                {
+                    await Task.Delay(150, timeout.Token);
+                }
+            }
+            var device = await http.GetFromJsonAsync<System.Text.Json.JsonElement>("/api/device", timeout.Token);
+            Assert.Equal(config.ServerId, device.GetProperty("deviceId").GetString());
+            Assert.Equal("127.0.0.1", device.GetProperty("host").GetString());
+            Assert.False(device.GetProperty("capabilities").GetProperty("thumbnails").GetBoolean());
+            var fingerprint = device.GetProperty("certificateFingerprint").GetString();
+            using var handler = new HttpClientHandler();
+            handler.ServerCertificateCustomValidationCallback = (_, cert, _, _) =>
+                cert != null && CertificateHelpers.CertificateFingerprintSha256(cert) == fingerprint;
+            using var https = new HttpClient(handler);
+            https.DefaultRequestHeaders.Authorization = new("Bearer", PortableState.ReadAdminToken());
+            var settings = await https.GetFromJsonAsync<System.Text.Json.JsonElement>(
+                $"https://127.0.0.1:{config.NetworkSecurity.HttpsPort}/api/admin/config", timeout.Token);
+            Assert.False(settings.GetProperty("desktopIntegration").GetBoolean());
+        }
+        finally
+        {
+            if (!server.HasExited)
+            {
+                server.Kill();
+            }
+            await server.WaitForExitAsync();
+        }
+    }
+
+    [Fact]
+    public void PortableState_RefusesLostKeyRingAndConcurrentWriters()
+    {
+        using var temp = new TransferDirectory();
+        using var instance = PortableState.LockInstance();
+        Assert.Throws<IOException>(() => { using var second = PortableState.LockInstance(); });
+        var store = new ServerStore(AppContext.BaseDirectory);
+        Assert.Equal(store.AdminToken, PortableState.ReadAdminToken());
+        string original = File.ReadAllText(store.ConfigPath);
+        Directory.Move(Path.Combine(AppPaths.ConfigDirectory, "keys"), Path.Combine(AppPaths.ConfigDirectory, "backup"));
+        Assert.Throws<System.Security.Cryptography.CryptographicException>(() => new ServerStore(AppContext.BaseDirectory));
+        Assert.Equal(original, File.ReadAllText(store.ConfigPath));
+    }
+#endif
+
+    [Fact]
     public async Task InterruptedUpload_PreservesOriginalAndRemovesStagingFile()
     {
         using var temp = new TransferDirectory();
@@ -128,7 +282,7 @@ public sealed partial class CoreBehaviorTests
         using var duplicate = new MultipartFormDataContent
         {
             { new StringContent("one"), "files", "old.txt" },
-            { new StringContent("two"), "files", "OLD.txt" }
+            { new StringContent("two"), "files", OperatingSystem.IsLinux() ? "old.txt" : "OLD.txt" }
         };
         using var conflict = await http.PostAsync(url, duplicate);
         Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
@@ -207,7 +361,7 @@ public sealed partial class CoreBehaviorTests
         public TransferDirectory()
         {
             Directory.CreateDirectory(Data);
-            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", _folder.FullName);
+            Environment.SetEnvironmentVariable("LANFILESERVER_CONFIG_DIR", Path.Combine(_folder.FullName, "config"));
         }
 
         public string Create(string name, string contents)

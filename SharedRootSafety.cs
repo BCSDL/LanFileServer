@@ -5,11 +5,17 @@ namespace LanFileServer;
 /// </summary>
 public static class SharedRootSafety
 {
-    private const string ProtectedRootMessage = "不要共享磁盘根目录、Windows、Program Files 或 ProgramData 等系统目录。请改为共享明确的业务文件夹。";
+    private const string ProtectedRootMessage = "不能共享卷根目录、系统目录或服务端配置目录。请改为共享明确的业务文件夹。";
+    internal static StringComparison Comparison => OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+    internal static StringComparer Comparer => OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     /// <summary>Normalizes user-entered Windows drive shorthand such as D\Share into D:\Share.</summary>
     public static string NormalizePhysicalPath(string physicalPath)
     {
         string trimmed = physicalPath.Trim().Trim('"');
+        if (!OperatingSystem.IsWindows() && !Path.IsPathFullyQualified(trimmed))
+        {
+            throw new InvalidOperationException("请输入服务端的绝对路径。");
+        }
         if (OperatingSystem.IsWindows() &&
             trimmed.Length >= 2 &&
             char.IsLetter(trimmed[0]) &&
@@ -63,7 +69,7 @@ public static class SharedRootSafety
         }
 
         return paths
-            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Distinct(Comparer)
             .ToList();
     }
 
@@ -84,6 +90,10 @@ public static class SharedRootSafety
     /// <summary>Returns true when the root is a drive root or protected system directory.</summary>
     public static bool IsProtectedSharedRoot(string physicalPath)
     {
+        if (!Path.IsPathFullyQualified(physicalPath))
+        {
+            return true;
+        }
         string expandedPath = Path.GetFullPath(physicalPath);
         string fullPath = NormalizeForComparison(expandedPath);
 
@@ -92,6 +102,15 @@ public static class SharedRootSafety
             string.Equals(fullPath, NormalizeForComparison(driveRoot), StringComparison.OrdinalIgnoreCase))
         {
             return true;
+        }
+
+        if (!AppPaths.DesktopIntegration)
+        {
+            string state = NormalizeForComparison(AppPaths.ConfigDirectory);
+            if (Within(state, fullPath) || Within(fullPath, state))
+            {
+                return true;
+            }
         }
 
         foreach (string protectedDirectory in ProtectedDirectories())
@@ -112,10 +131,22 @@ public static class SharedRootSafety
         return false;
     }
 
+    private static bool Within(string path, string parent) =>
+        path.Equals(parent, StringComparison.OrdinalIgnoreCase) ||
+        path.StartsWith(parent + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+
+    internal static bool IsBlockedDirectPath(string path) =>
+        !AppPaths.DesktopIntegration && IsProtectedSharedRoot(path);
+
     private static IEnumerable<string> ProtectedDirectories()
     {
         if (!OperatingSystem.IsWindows())
         {
+            foreach (string systemPath in new[] { "/bin", "/boot", "/dev", "/etc", "/proc", "/root", "/run",
+                "/sbin", "/sys", "/usr", "/System", "/Library", "/private/etc", "/private/var/db", "/var/lib", "/var/log" })
+            {
+                yield return systemPath;
+            }
             yield break;
         }
 
