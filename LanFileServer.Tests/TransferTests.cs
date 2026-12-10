@@ -147,6 +147,26 @@ public sealed partial class CoreBehaviorTests
                 server.Kill();
             }
             await server.WaitForExitAsync();
+            await WaitForInstanceUnlockAsync();
+        }
+    }
+
+    private static async Task WaitForInstanceUnlockAsync()
+    {
+        // Windows 可能在进程退出通知到达后才释放句柄。按实际可重启状态清理，不跳过持续占用。
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            try
+            {
+                using var instance = PortableState.LockInstance();
+                return;
+            }
+            catch (IOException ex) when (OperatingSystem.IsWindows() &&
+                (ex.HResult & 0xffff) == 32 && elapsed.Elapsed < TimeSpan.FromSeconds(5))
+            {
+                await Task.Delay(50);
+            }
         }
     }
 
