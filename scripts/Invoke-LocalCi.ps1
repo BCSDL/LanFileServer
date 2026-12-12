@@ -65,6 +65,9 @@ try {
     Get-ChildItem -LiteralPath (Join-Path $repoRoot "scripts") -Filter "*.ps1" |
         ForEach-Object { Test-PowerShellSyntax $_.FullName }
 
+    Step "Upgrade recovery smoke test"
+    & (Join-Path $repoRoot "scripts\Test-UpdateRecovery.ps1")
+
     Step "Self-contained publish smoke test"
     if (Test-Path -LiteralPath $publishCheck) {
         Remove-Item -LiteralPath $publishCheck -Recurse -Force
@@ -80,6 +83,7 @@ try {
         "--self-contained",
         "true",
         "-p:PublishSingleFile=true",
+        "-p:IncludeNativeLibrariesForSelfExtract=true",
         "-p:EnableCompressionInSingleFile=true",
         "-o",
         $publishCheck
@@ -109,6 +113,8 @@ try {
     }
 
     Write-Host ""
+    Step "Published SQLite read/write smoke test"
+    Invoke-Checked (Join-Path $publishCheck "LanFileServer.exe") @("--check-storage")
     Write-Host "Local CI completed successfully."
 }
 finally {

@@ -118,7 +118,7 @@ public static class LanFileServerEndpoints
             return Results.Ok(new
             {
                 scheme = "lan-file-access",
-                capabilities = new { thumbnails = PreviewHelpers.SupportsThumbnails },
+                capabilities = new { thumbnails = PreviewHelpers.SupportsThumbnails, validatedRanges = true, downloadMetadata = true, resumableUploads = true, directoryUploads = true, transferHistory = true },
                 version = config.Version,
                 deviceId = config.ServerId,
                 deviceName = config.ServerName,
@@ -192,7 +192,7 @@ public static class LanFileServerEndpoints
                     x.Revoked,
                     url = TempShareUrl(baseUrl, x)
                 }),
-                logs = config.AccessLogs.OrderByDescending(x => x.Time).Take(80)
+                logs = store.Audit.Search(pageSize: 80).Items
             });
         });
 
@@ -407,11 +407,46 @@ public static class LanFileServerEndpoints
             return Results.Ok(new { message = "客户端授权已撤销" });
         });
 
+        app.MapGet("/api/admin/storage", (HttpRequest request) =>
+        {
+            request.HttpContext.Response.Headers.CacheControl = "no-store";
+            return store.Authenticate(request).IsAdmin
+                ? Results.Ok(store.RootSnapshot().Select(StorageCapacity.Read).ToArray())
+                : Results.Unauthorized();
+        });
+
+        app.MapPost("/api/transfers/{kind}/{id:guid}/outcome", (HttpRequest request, string kind, Guid id, TransferMonitor.ClientOutcome outcome) =>
+        {
+            var auth = store.Authenticate(request);
+            return auth.IsAuthenticated ? store.Transfers.NoteClient(ResumableUploads.Owner(auth), id, kind, outcome) : Results.Unauthorized();
+        }).RequireRateLimiting(DeploymentSecurity.TransferRatePolicy);
+
+        app.MapGet("/api/transfers/{kind}/{id:guid}", (HttpRequest request, string kind, Guid id) =>
+        {
+            request.HttpContext.Response.Headers.CacheControl = "private, no-store";
+            var auth = store.Authenticate(request);
+            if (!auth.IsAuthenticated)
+            {
+                return Results.Unauthorized();
+            }
+
+            var task = store.Transfers.Find(ResumableUploads.Owner(auth), id, kind);
+            return task == null ? Results.NotFound() : Results.Ok(task);
+        });
+
+        app.MapGet("/api/admin/transfers", (HttpRequest request) =>
+        {
+            request.HttpContext.Response.Headers.CacheControl = "no-store";
+            return store.Authenticate(request).IsAdmin
+                ? Results.Ok(store.Transfers.Snapshot())
+                : Results.Unauthorized();
+        });
+
         app.MapGet("/api/admin/logs", (HttpRequest request) =>
         {
             var auth = store.Authenticate(request);
             return auth.IsAdmin
-                ? Results.Ok(store.Snapshot().AccessLogs.OrderByDescending(x => x.Time).Take(200))
+                ? Results.Ok(store.Audit.Search(pageSize: 200).Items)
                 : Results.Unauthorized();
         });
 
@@ -431,33 +466,7 @@ public static class LanFileServerEndpoints
                 return Results.Unauthorized();
             }
 
-            var logs = store.Snapshot().AccessLogs.AsEnumerable();
-            logs = FilterTimeRange(logs, from, to, log => log.Time);
-            if (!string.IsNullOrWhiteSpace(client))
-            {
-                logs = logs.Where(log =>
-                    Contains(log.ActorId, client) ||
-                    Contains(log.ActorName, client) ||
-                    Contains(log.RemoteIp, client));
-            }
-
-            if (!string.IsNullOrWhiteSpace(id))
-            {
-                logs = logs.Where(log =>
-                    Contains(log.LogId, id) ||
-                    Contains(log.ActorId, id) ||
-                    Contains(log.Target, id));
-            }
-
-            if (!string.IsNullOrWhiteSpace(path))
-            {
-                logs = logs.Where(log => Contains(log.Target, path));
-            }
-
-            return Results.Ok(ToPagedResult(
-                logs.OrderByDescending(x => x.Time),
-                page,
-                pageSize));
+            return Results.Ok(store.Audit.Search(page, pageSize, client, ParseQueryTime(from), ParseQueryTime(to), id, path));
         });
 
         app.MapGet("/api/admin/startup-command", (HttpRequest request) =>
@@ -481,8 +490,91 @@ public static class LanFileServerEndpoints
         });
     }
 
+    private sealed record DirectoryUpload(string RootId, string Path, string RelativePath);
+
+    /// <summary>从已存在的授权目录逐层创建子目录，允许并发任务重复请求同一目录。</summary>
+    private static IResult EnsureUploadDirectory(ServerStore store, ServerEventHub events, HttpRequest request, DirectoryUpload input)
+    {
+        var auth = store.Authenticate(request);
+        if (!auth.IsAuthenticated)
+        {
+            return Results.Unauthorized();
+        }
+        if (string.IsNullOrWhiteSpace(input.RootId) || input.Path is not { Length: <= 4096 } ||
+            input.RelativePath is not { Length: > 0 and <= 4096 } || input.Path.Contains(':') ||
+            input.Path.Replace('\\', '/').Split('/').Any(x => x is "." or ".."))
+        {
+            return Results.BadRequest();
+        }
+        var root = store.FindRoot(input.RootId);
+        if (root == null || !CanWrite(auth, root) || !EnsureRootAllowed(root, out _))
+        {
+            return WriteAccessDenied(auth);
+        }
+        var names = input.RelativePath.Split('/');
+        if (names.Length > 64 || names.Any(name => !FileAccessHelpers.TryNormalizeEntryName(name, out string clean)
+            || clean != name || name.Length > 255 || name.Contains(':') || FileAccessHelpers.IsUploadStage(name)))
+        {
+            return Results.BadRequest();
+        }
+        try
+        {
+            string current = FileAccessHelpers.SafePath(root.PhysicalPath, input.Path);
+            if (!Directory.Exists(current))
+            {
+                return Results.NotFound();
+            }
+            bool created = false;
+            foreach (var name in names)
+            {
+                current = FileAccessHelpers.SafePath(current, name);
+                if (File.Exists(current))
+                {
+                    return Results.Conflict();
+                }
+                if (!Directory.Exists(current))
+                {
+                    Directory.CreateDirectory(current);
+                    created = true;
+                }
+            }
+            if (created)
+            {
+                store.AddLog(request, auth, "mkdir", $"{root.Id}:{FileAccessHelpers.ToVirtualPath(root.PhysicalPath, current)}", "ok");
+                PublishFilesChanged(events, "api-mkdir", root, input.Path, 1);
+            }
+            return Results.NoContent();
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return Results.StatusCode(403);
+        }
+        catch (Exception e) when (e is ArgumentException or PathTooLongException)
+        {
+            return Results.BadRequest();
+        }
+        catch (IOException)
+        {
+            return Results.Conflict();
+        }
+    }
+
     private static void MapFileEndpoints(WebApplication app, ServerStore store, ServerEventHub eventHub)
     {
+        app.MapPost("/api/files/directories", (HttpRequest request, DirectoryUpload input) =>
+            EnsureUploadDirectory(store, eventHub, request, input)).RequireRateLimiting(DeploymentSecurity.TransferRatePolicy);
+
+        var uploads = new ResumableUploads(app, store, store.Transfers);
+        var uploadRoutes = app.MapGroup("/api/uploads/{id:guid}")
+            .RequireRateLimiting(DeploymentSecurity.TransferRatePolicy);
+        uploadRoutes.MapPost("", (HttpRequest request, Guid id, ResumableUploads.Start start) =>
+            uploads.Handle(request, id, "open", start));
+        uploadRoutes.MapPut("", (HttpRequest request, Guid id) => uploads.Handle(request, id, "chunk"));
+        uploadRoutes.MapDelete("", (HttpRequest request, Guid id) => uploads.Handle(request, id, "cancel"));
+        uploadRoutes.MapPost("/complete", (HttpRequest request, Guid id) =>
+            uploads.Handle(request, id, "complete", published: (root, path) =>
+                PublishFilesChanged(eventHub, "api-upload", root, path, 1)));
+
         app.MapGet("/api/files", (
             HttpRequest request,
             string? rootId,
@@ -549,7 +641,7 @@ public static class LanFileServerEndpoints
                 : Results.Ok(sortedItems);
         });
 
-        app.MapGet("/api/download", (HttpRequest request, string? rootId, string? path) =>
+        app.MapMethods("/api/download", new[] { HttpMethods.Get, HttpMethods.Head }, (HttpRequest request, string? rootId, string? path) =>
         {
             var auth = store.Authenticate(request);
             if (!CanRead(auth))
@@ -557,30 +649,41 @@ public static class LanFileServerEndpoints
                 return Results.Unauthorized();
             }
 
+            IResult Send(Func<IResult> result) => store.Transfers.Download(request, auth,
+                System.Text.Json.JsonSerializer.Serialize(new[] { rootId, path }), Path.GetFileName(path ?? ""), result);
+            IResult Track(IResult error) => request.Headers.ContainsKey("X-Transfer-Id") ? Send(() => error) : error;
+
             var root = ResolveRoot(store, rootId);
             if (root == null)
             {
-                return Results.BadRequest("共享路径不存在");
+                return Track(Results.BadRequest("共享路径不存在"));
             }
 
             if (!CanRead(auth, root))
             {
-                return WriteAccessDenied(auth);
+                return Track(WriteAccessDenied(auth));
             }
 
             if (!EnsureRootAllowed(root, out string rootMessage))
             {
-                return Results.BadRequest(rootMessage);
+                return Track(Results.BadRequest(rootMessage));
             }
 
             string fullPath = FileAccessHelpers.SafePath(root.PhysicalPath, path);
             if (!File.Exists(fullPath))
             {
-                return Results.NotFound("文件不存在");
+                return Track(Results.NotFound("文件不存在"));
             }
 
-            store.AddLog(request, auth, "download", $"{root.Id}:{path}", "ok");
-            return FileAccessHelpers.FileResult(fullPath, download: true);
+            // 续传预检与 GET 使用相同的授权和版本校验，但不重复计入下载记录。
+            if (!HttpMethods.IsHead(request.Method))
+            {
+                store.AddLog(request, auth, "download", $"{root.Id}:{path}", "ok");
+            }
+
+            request.HttpContext.Response.Headers.CacheControl = "private, no-store";
+            IResult OpenFile() => FileAccessHelpers.FileResult(fullPath, download: true, includeValidators: true);
+            return HttpMethods.IsHead(request.Method) ? OpenFile() : Send(OpenFile);
         }).RequireRateLimiting(DeploymentSecurity.TransferRatePolicy);
 
         app.MapGet("/api/view", (HttpRequest request, string? rootId, string? path) =>
@@ -614,7 +717,7 @@ public static class LanFileServerEndpoints
             }
 
             store.AddLog(request, auth, "view", $"{root.Id}:{path}", "ok");
-            return FileAccessHelpers.FileResult(fullPath, download: false);
+            return FileAccessHelpers.FileResult(fullPath, download: false, includeValidators: true);
         }).RequireRateLimiting(DeploymentSecurity.TransferRatePolicy);
 
         app.MapGet("/api/stream", (HttpRequest request, string? rootId, string? path) =>
@@ -647,7 +750,7 @@ public static class LanFileServerEndpoints
                 return Results.NotFound("文件不存在");
             }
 
-            return FileAccessHelpers.FileResult(fullPath, download: false);
+            return FileAccessHelpers.FileResult(fullPath, download: false, includeValidators: true);
         }).RequireRateLimiting(DeploymentSecurity.TransferRatePolicy);
 
         app.MapGet("/api/preview/text", async (HttpRequest request, string? rootId, string? path, int? maxChars) =>
@@ -761,7 +864,36 @@ public static class LanFileServerEndpoints
             }
 
             var cancellation = request.HttpContext.RequestAborted;
-            var form = await request.ReadFormAsync(cancellation);
+            var transferId = Guid.NewGuid();
+            long received = 0;
+            void Track(string state) => store.Transfers.Report(transferId, "upload", auth.ActorName,
+                $"{root.Name}/{FileAccessHelpers.NormalizeRelativePath(path)}", received, request.ContentLength, state);
+            Track("active");
+            var original = request.Body;
+            IFormCollection form;
+            try
+            {
+                request.Body = new TransferMonitor.CountingStream(original, count =>
+                {
+                    received += count;
+                    Track("active");
+                });
+                form = await request.ReadFormAsync(cancellation);
+            }
+            catch
+            {
+                Track(cancellation.IsCancellationRequested ? "cancelled" : "failed");
+                throw;
+            }
+            finally
+            {
+                request.Body = original;
+            }
+            request.HttpContext.Response.OnCompleted(() =>
+            {
+                Track(request.HttpContext.Response.StatusCode == 200 ? "done" : "failed");
+                return Task.CompletedTask;
+            });
             if (form.Files.Count == 0)
             {
                 return Results.BadRequest("未找到上传文件");
@@ -966,9 +1098,12 @@ public static class LanFileServerEndpoints
             }
 
             var items = FileAccessHelpers.NormalizeSelections(batch.Items);
+            IResult Track(IResult result, string name = "LanFileServer-selected.zip") =>
+                result is IStatusCodeHttpResult { StatusCode: >= 400 } && !request.Headers.ContainsKey("X-Transfer-Id")
+                    ? result : store.Transfers.Download(request, auth, System.Text.Json.JsonSerializer.Serialize(items), name, () => result);
             if (items.Count == 0)
             {
-                return Results.BadRequest("未选择文件或文件夹");
+                return Track(Results.BadRequest("未选择文件或文件夹"));
             }
 
             var zip = new ZipDownload(request.HttpContext.RequestAborted);
@@ -977,24 +1112,24 @@ public static class LanFileServerEndpoints
                 var root = ResolveRoot(store, item.RootId);
                 if (root == null)
                 {
-                    return Results.BadRequest("共享路径已不存在，请刷新后重试");
+                    return Track(Results.BadRequest("共享路径已不存在，请刷新后重试"));
                 }
                 if (!CanRead(auth, root))
                 {
-                    return WriteAccessDenied(auth);
+                    return Track(WriteAccessDenied(auth));
                 }
                 if (!EnsureRootAllowed(root, out string rootMessage))
                 {
-                    return Results.BadRequest(rootMessage);
+                    return Track(Results.BadRequest(rootMessage));
                 }
                 if (!zip.Add(FileAccessHelpers.SafePath(root.PhysicalPath, item.Path), item.Path, root))
                 {
-                    return Results.NotFound("选中的文件或目录已不可用，请刷新后重试");
+                    return Track(Results.NotFound("选中的文件或目录已不可用，请刷新后重试"));
                 }
             }
             string fileName = $"LanFileServer-selected-{DateTime.Now:yyyyMMddHHmmss}.zip";
             store.AddLog(request, auth, "download-zip", $"{items.Count} item(s)", "started");
-            return zip.Result(fileName);
+            return Track(zip.Result(fileName), fileName);
         }).RequireRateLimiting(DeploymentSecurity.TransferRatePolicy);
     }
 
@@ -1163,6 +1298,46 @@ public static class LanFileServerEndpoints
 
     private static void MapTempShareEndpoints(WebApplication app, ServerStore store, ServerEventHub eventHub)
     {
+        app.MapMethods("/api/admin/temp-shares/{id}/pickup", ["GET", "POST", "PUT", "DELETE"], (HttpRequest request, string id, string? address) =>
+        {
+            if (request.HttpContext.Connection.RemoteIpAddress is not { } peer ||
+                !System.Net.IPAddress.IsLoopback(peer.IsIPv4MappedToIPv6 ? peer.MapToIPv4() : peer) ||
+                !store.Authenticate(request).IsAdmin)
+            {
+                return Results.Unauthorized();
+            }
+
+            request.HttpContext.Response.Headers.CacheControl = "no-store";
+            if (HttpMethods.IsPut(request.Method))
+            {
+                return System.Net.IPAddress.TryParse(address, out var ip) && store.GuestPickup.Bind(id, ip)
+                    ? Results.NoContent() : Results.BadRequest();
+            }
+            if (HttpMethods.IsDelete(request.Method))
+            {
+                store.GuestPickup.End(id);
+                return Results.NoContent();
+            }
+            var share = store.TempShares().FirstOrDefault(x => x.Id == id);
+            if (share == null || share.Revoked || share.ExpiresAt <= DateTime.UtcNow)
+            {
+                return Results.NotFound();
+            }
+
+            if (HttpMethods.IsPost(request.Method) && (RemainingDownloads(share) == 0 || !store.GuestPickup.Begin(share)))
+            {
+                return Results.Conflict();
+            }
+
+            var progress = store.GuestPickup.Read(id);
+            return progress == null ? Results.NotFound() : Results.Ok(new
+            {
+                progress.Delivered,
+                progress.Total,
+                progress.Active,
+                remaining = RemainingDownloads(share)
+            });
+        });
         app.MapGet("/api/admin/temp-shares", (
             HttpRequest request,
             int? page,
@@ -1366,7 +1541,7 @@ public static class LanFileServerEndpoints
                 : ShareArchive(store, eventHub, share, selected.Select(i => share.Items[i]), share.Name, cancellation);
         }).RequireRateLimiting(DeploymentSecurity.TransferRatePolicy);
 
-        app.MapGet("/share/{id}/download", (string id, string? key, string? rootId, string? path, CancellationToken cancellation) =>
+        app.MapGet("/share/{id}/download", (string id, string? key, string? rootId, string? path, int? item, CancellationToken cancellation) =>
         {
             var share = store.GetTempShare(id, key);
             if (share == null)
@@ -1374,11 +1549,13 @@ public static class LanFileServerEndpoints
                 return Results.NotFound("临时分享不存在、已撤销、已过期或下载次数已用尽");
             }
 
-            var item = share.Items.FirstOrDefault(x =>
+            var selected = item.HasValue
+                ? item.Value >= 0 && item.Value < share.Items.Count && rootId == null && path == null ? share.Items[item.Value] : null
+                : share.Items.FirstOrDefault(x =>
                 string.Equals(x.RootId, rootId, StringComparison.OrdinalIgnoreCase) &&
                 string.Equals(FileAccessHelpers.NormalizeRelativePath(x.Path), FileAccessHelpers.NormalizeRelativePath(path), SharedRootSafety.Comparison));
 
-            if (item == null)
+            if (selected == null)
             {
                 return Results.Unauthorized();
             }
@@ -1386,9 +1563,9 @@ public static class LanFileServerEndpoints
             string fullPath;
             SharedRoot? root = null;
 
-            if (!string.IsNullOrWhiteSpace(item.PhysicalPath))
+            if (!string.IsNullOrWhiteSpace(selected.PhysicalPath))
             {
-                fullPath = item.PhysicalPath;
+                fullPath = selected.PhysicalPath;
                 if (SharedRootSafety.IsBlockedDirectPath(fullPath) || FileAccessHelpers.PathTraversesReparsePoint(fullPath) || FileAccessHelpers.IsUploadStage(fullPath))
                 {
                     return Results.NotFound("所选项目已不可用");
@@ -1396,7 +1573,7 @@ public static class LanFileServerEndpoints
             }
             else
             {
-                root = ResolveRoot(store, rootId);
+                root = store.FindRoot(selected.RootId);
                 if (root == null)
                 {
                     return Results.NotFound("共享路径不存在");
@@ -1407,7 +1584,12 @@ public static class LanFileServerEndpoints
                     return Results.BadRequest(rootMessage);
                 }
 
-                fullPath = FileAccessHelpers.SafePath(root.PhysicalPath, path);
+                fullPath = FileAccessHelpers.SafePath(root.PhysicalPath, selected.Path);
+            }
+
+            if (selected.DirectoryAtCreation is bool expected && Directory.Exists(fullPath) != expected)
+            {
+                return Results.NotFound("分享项目类型已改变，请重新分享。");
             }
 
             if (File.Exists(fullPath))
@@ -1418,7 +1600,8 @@ public static class LanFileServerEndpoints
                 }
 
                 PublishTempShareChanged(eventHub, "downloaded", share);
-                return FileAccessHelpers.FileResult(fullPath, download: true);
+                return store.GuestPickup.Track(id, [share.Items.IndexOf(selected)], store.Transfers.Download(
+                    FileAccessHelpers.FileResult(fullPath, download: true), "临时分享", Path.GetFileName(fullPath)));
             }
 
             if (!Directory.Exists(fullPath))
@@ -1427,7 +1610,7 @@ public static class LanFileServerEndpoints
             }
 
             string name = root?.Name ?? Path.GetFileName(Path.TrimEndingDirectorySeparator(fullPath));
-            return ShareArchive(store, eventHub, share, [item], name, cancellation);
+            return ShareArchive(store, eventHub, share, [selected], name, cancellation);
         }).RequireRateLimiting(DeploymentSecurity.TransferRatePolicy);
     }
 
@@ -1923,7 +2106,8 @@ public static class LanFileServerEndpoints
                 }
                 path = FileAccessHelpers.SafePath(root.PhysicalPath, item.Path);
             }
-            if ((root == null && SharedRootSafety.IsBlockedDirectPath(path)) || !zip.Add(path, item.Path, root))
+            if ((item.DirectoryAtCreation is bool expected && Directory.Exists(path) != expected) ||
+                (root == null && SharedRootSafety.IsBlockedDirectPath(path)) || !zip.Add(path, item.Path, root))
             {
                 return Results.NotFound("所选项目已不可用，请重新选择");
             }
@@ -1939,7 +2123,9 @@ public static class LanFileServerEndpoints
             return Results.BadRequest("临时分享已失效或下载次数已用尽");
         }
         PublishTempShareChanged(events, "downloaded", share);
-        return zip.Result($"{SafeFileName(name)}-{DateTime.Now:yyyyMMddHHmmss}.zip");
+        string fileName = $"{SafeFileName(name)}-{DateTime.Now:yyyyMMddHHmmss}.zip";
+        return store.GuestPickup.Track(share.Id, items.Select(item => share.Items.IndexOf(item)),
+            store.Transfers.Download(zip.Result(fileName), "临时分享", fileName));
     }
 
     private static string SafeFileName(string value)

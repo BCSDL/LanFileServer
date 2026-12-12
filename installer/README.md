@@ -1,5 +1,7 @@
 # LanFileServer 安装说明
 
+普通局域网升级可选 `LanFileServer.Update.cmd`，前提是已安装在标准路径，启用 HTTP 和自签名 HTTPS，服务运行中且没有传输。升级前关闭桌面管理器和分享窗口，断开移动客户端。先从可信来源取得完整安装包，解压后启动。没有内置远程下载或定时更新。若要变更网络、修复注册或首次安装，使用下方 Setup。
+
 1. 运行 `Publish-Windows.ps1` 生成发布包。
 2. 右键 `LanFileServer.Setup.cmd`，选择“以管理员身份运行”。
 3. 安装器会复制程序到 `C:\ProgramData\LanFileServer\App`。

@@ -48,7 +48,7 @@ public static class HtmlPages
         string rows = string.Join("", share.Items.Select((item, index) =>
         {
             string name = TempShareItemDisplayName(item);
-            string href = $"/share/{Uri.EscapeDataString(share.Id)}/download?key={Uri.EscapeDataString(share.Key)}&rootId={Uri.EscapeDataString(item.RootId)}&path={Uri.EscapeDataString(item.Path)}";
+            string href = $"/share/{Uri.EscapeDataString(share.Id)}/download?key={Uri.EscapeDataString(share.Key)}&item={index}";
             string encodedName = HtmlEncoder.Default.Encode(name);
             string encodedHref = HtmlEncoder.Default.Encode(href);
             return $"""
@@ -93,6 +93,12 @@ public static class HtmlPages
         #zip-selected { background: transparent; color: #0f766e; }
         #zip-selected[hidden] { display: none; }
         .item-select span { word-break: break-all; }
+        .receipt { display:flex; flex-wrap:wrap; gap:8px 16px; align-items:center; font-size:14px; margin-top:14px; }
+        .receipt strong { color:#09695e; border-inline-start:3px solid #119584; padding-inline-start:8px; }
+        .actions { padding-block:12px; border-block:1px solid #c6cdd4; }
+        li a { padding:10px 4px; }
+        :focus-visible { outline:3px solid #2684bd; outline-offset:2px; }
+        @media (prefers-color-scheme: dark) { .receipt strong { color:#82dfcf; } .actions { border-color:#384453; } }
         #selection-status { margin-left: auto; }
         @media (max-width: 560px) { #selection-status { width: 100%; margin-left: 0; } li { align-items: flex-start; } }
         @media (prefers-color-scheme: dark) {
@@ -108,8 +114,8 @@ public static class HtmlPages
 <body>
     <main>
         <h1>{{HtmlEncoder.Default.Encode(share.Name)}}</h1>
-        <p class="muted">此链接将在 {{share.ExpiresAt.ToLocalTime():yyyy-MM-dd HH:mm:ss}} 过期。</p>
-        <p class="muted">剩余下载次数：{{remainingDownloads}} / {{share.MaxDownloads}} · 每个 ZIP 计 1 次</p>
+        <div class="receipt"><strong>只读取件</strong><span>{{share.Items.Count}} 个项目</span><span>剩余 {{remainingDownloads}} 次</span></div>
+        <p class="muted">截止 {{share.ExpiresAt.ToLocalTime():yyyy-MM-dd HH:mm:ss}} · 每个 ZIP 计 1 次</p>
         <form method="post" action="/share/{{Uri.EscapeDataString(share.Id)}}/download-selected?key={{Uri.EscapeDataString(share.Key)}}">
         <div class="actions">
             <label class="select-all"><input id="select-all" type="checkbox" checked>全选</label>
@@ -232,7 +238,9 @@ public static class HtmlPages
         header { background: var(--panel); border-bottom: 1px solid var(--line); padding: 14px 18px; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
         h1 { margin: 0; font-size: 18px; }
         h2 { margin: 0 0 12px; font-size: 15px; }
-        main { max-width: 1240px; margin: 0 auto; padding: 16px; display: grid; gap: 12px; }
+        main { max-width: 1240px; margin: 0 auto; padding: 16px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+        main .panel, main .grid, main .two-col { min-width: 0; }
+        #device-info { overflow-wrap: anywhere; }
         .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
         .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px; }
         .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
@@ -278,6 +286,9 @@ public static class HtmlPages
         .share-table-wrap { max-height: 310px; overflow: auto; }
         .compact-table th, .compact-table td { padding: 6px 8px; }
         .share-title, .share-path { display: block; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; word-break: normal; }
+        #temp-shares .pickup-state { display:inline-block; font-size:12px; margin:3px 0; border-inline-start:3px solid currentColor; padding-inline-start:6px; }
+        #temp-shares .available { color:var(--accent, #12786b); }
+        #temp-shares a:not([href]) { color:inherit; text-decoration:none; }
         th.sortable { cursor: pointer; user-select: none; }
         [hidden] { display: none !important; }
         .modal-backdrop { position: fixed; inset: 0; z-index: 50; display: flex; align-items: center; justify-content: center; padding: 24px; background: rgba(5, 10, 15, 0.72); }
@@ -292,6 +303,32 @@ public static class HtmlPages
         .table-select { width: 100%; min-width: 0; }
         .client-actions { display: flex; gap: 5px; flex-wrap: wrap; }
         .client-root-editor { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+        #transfer-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+        #transfer-tools input { flex: 1 1 160px; min-width: 0; max-width: 330px; }
+        #transfer-tools select { min-width: 0; width: auto; }
+        #transfer-stats { margin-left: auto; color: var(--muted); }
+        #storage-list { display: grid; gap: 10px; }
+        .storage-line { display: grid; grid-template-columns: minmax(110px, 1fr) minmax(140px, 2fr) minmax(175px, auto) 90px; align-items: center; gap: 10px; }
+        .storage-line strong { overflow-wrap: anywhere; }
+        .storage-line progress { width: 100%; height: 12px; accent-color: var(--accent); }
+        .storage-line.low { color: var(--danger); }
+        .storage-line.low progress { accent-color: var(--danger); }
+        @media (max-width: 650px) {
+            .storage-line { grid-template-columns: minmax(0, 1fr) auto; gap: 5px; }
+            .storage-line progress { grid-row: 2; grid-column: 1/-1; }
+            .storage-line small { grid-column: 1/-1; }
+        }
+        #transfer-table progress { display: block; width: 100%; height: 7px; accent-color: var(--accent); margin: 5px 0; }
+        #transfer-table small { display: block; color: var(--muted); }
+        #transfer-table .failed { color: var(--danger); }
+        #transfer-table .done { color: var(--accent); }
+        @media (max-width: 760px) {
+            #transfer-table thead { display: none; }
+            #transfer-table tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; border-bottom: 1px solid var(--line); }
+            #transfer-table td { border: 0; padding: 5px 8px; }
+            #transfer-table td:nth-child(3), #transfer-table td[colspan] { grid-column: 1 / -1; }
+            #transfer-table td:nth-child(even) { text-align: right; }
+        }
         .client-root-editor h2 { margin-bottom: 8px; }
         .client-root-editor label { display: inline-flex; align-items: center; gap: 7px; }
         .client-root-editor table input[type="checkbox"] { display: block; margin: 0 auto; }
@@ -303,7 +340,8 @@ public static class HtmlPages
         .security-checks { display: flex; flex-wrap: wrap; gap: 16px; margin: 12px 0; }
         .security-checks label { display: inline-flex; align-items: center; gap: 7px; }
         .config-preview { max-height: 360px; overflow: auto; padding: 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--input); white-space: pre-wrap; word-break: break-word; }
-        @media (max-width: 900px) { .grid, .two-col { grid-template-columns: 1fr; } header { align-items: stretch; } input, select, button { flex: 1 1 130px; min-width: 0; } }
+        @media (max-width: 1120px) { .access-grid { grid-template-columns: minmax(0, 1fr); } }
+        @media (max-width: 900px) { .grid, .two-col { grid-template-columns: minmax(0, 1fr); } header { align-items: stretch; } input, select, button { flex: 1 1 130px; min-width: 0; } }
         @media (max-width: 900px) { .security-grid { grid-template-columns: 1fr; } }
     </style>
 </head>
@@ -513,6 +551,36 @@ public static class HtmlPages
     </section>
 
     <section class="panel">
+        <div class="row"><h2 style="margin:0">共享目录磁盘容量</h2>
+            <span id="storage-time" class="muted"></span>
+            <button id="storage-refresh" style="margin-left:auto">刷新</button>
+        </div>
+        <div id="storage-list" class="muted"></div>
+    </section>
+
+    <section class="panel">
+        <h2>传输任务</h2>
+        <div id="transfer-tools">
+            <select id="transfer-kind" aria-label="传输方向"><option value="">全部方向</option><option value="upload">上传</option><option value="download">下载</option></select>
+            <select id="transfer-status" aria-label="传输状态"><option value="">全部状态</option><option value="active">进行中</option><option value="waiting">等待续传</option><option value="verifying">校验中</option><option value="done">已完成</option><option value="failed">失败</option><option value="cancelled">已中断</option></select>
+            <input id="transfer-filter" type="search" placeholder="任务编号、文件名或客户端" aria-label="搜索传输任务">
+            <button id="transfer-refresh">刷新</button>
+            <span id="transfer-stats"></span>
+        </div>
+        <div class="table-wrap">
+            <table id="transfer-table">
+                <thead><tr><th>文件 / 方向</th><th style="width:17%">客户端</th><th style="width:29%">进度</th><th style="width:112px">状态</th><th style="width:174px">最近更新</th></tr></thead>
+                <tbody id="transfers"></tbody>
+            </table>
+        </div>
+        <div class="pager">
+            <button id="transfer-prev">上一页</button>
+            <span id="transfer-page"></span>
+            <button id="transfer-next">下一页</button>
+        </div>
+    </section>
+
+    <section class="panel">
         <h2>访问日志</h2>
         <div class="filters">
             <input id="log-client-filter" placeholder="客户端/IP">
@@ -626,7 +694,7 @@ function fmtTime(value) {
 
 function fmtSize(bytes) {
     if (!bytes) return '-';
-    const units = ['B', 'KB', 'MB', 'GB'];
+    const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
     let size = bytes, i = 0;
     while (size >= 1024 && i < units.length - 1) { size /= 1024; i++; }
     return `${size.toFixed(i ? 1 : 0)} ${units[i]}`;
@@ -775,9 +843,10 @@ async function loadConfig(options = {}) {
     renderNetworkSecurity();
     renderRoots(selectedRootId);
     renderClients();
+    loadStorage();
 
     if (options.refreshActivity) {
-        await Promise.all([loadTempShares(), loadLogs(), loadPairRequests()]);
+        await Promise.all([loadTempShares(), loadLogs(), loadPairRequests(), loadTransfers()]);
     }
 }
 
@@ -969,9 +1038,18 @@ function renderTempShares(items, result) {
         const pathText = escapeHtml(s.pathText || '');
         const maxDownloads = Number(s.maxDownloads || 0);
         const downloadText = maxDownloads > 0 ? `${s.downloadCount}/${maxDownloads}` : `${s.downloadCount}`;
-        const stateText = s.revoked ? '已撤销' : s.limitReached ? '次数用尽' : escapeHtml(s.id);
+        const stateText = s.revoked ? '已撤销' : s.limitReached ? '次数用尽' : new Date(s.expiresAt) <= new Date() ? '已到期' : '可取件';
         tr.innerHTML = `<td><a class="share-title" href="${escapeHtml(s.url)}" target="_blank" title="${shareName}">${shareName}</a><span class="muted">${stateText}</span><span class="muted share-path" title="${pathText}">${pathText}</span></td><td>${fmtTime(s.expiresAt)}</td><td>${downloadText}</td><td>${escapeHtml(s.creatorName || s.creatorId || '-')}</td><td><button class="danger" data-id="${escapeHtml(s.id)}">撤销</button></td>`;
         tr.querySelector('button').onclick = () => revokeTempShare(s.id);
+        const title = tr.querySelector('.share-title');
+        const badge = title.nextElementSibling;
+        badge.classList.add('pickup-state');
+        badge.title = s.id;
+        if (stateText === '可取件') badge.classList.add('available');
+        else {
+            title.removeAttribute('href');
+            tr.querySelector('button').disabled = true;
+        }
         $('temp-shares').appendChild(tr);
     }
     if (!items?.length) $('temp-shares').innerHTML = '<tr><td colspan="5" class="muted">暂无临时分享。</td></tr>';
@@ -979,6 +1057,94 @@ function renderTempShares(items, result) {
     $('share-prev').disabled = result.page <= 1;
     $('share-next').disabled = result.page >= result.totalPages;
 }
+
+let transferPage = 1, transferBusy = false, transfers = [];
+function renderTransfers() {
+    const kind = $('transfer-kind').value, status = $('transfer-status').value;
+    const query = $('transfer-filter').value.trim().toLowerCase();
+    const active = t => ['active', 'receiving', 'verifying'].includes(t.status);
+    const direction = t => t.kind === 'download' ? 'download' : 'upload';
+    const filtered = transfers.filter(t => (!kind || direction(t) === kind)
+        && (!status || (status === 'active' ? active(t) : status === t.status))
+        && (!query || [t.id, t.name, t.actor].join(' ').toLowerCase().includes(query)));
+    const pages = Math.max(1, Math.ceil(filtered.length / 6));
+    transferPage = Math.min(pages, Math.max(transferPage, 1));
+    $('transfer-prev').disabled = transferPage === 1;
+    $('transfer-next').disabled = transferPage === pages;
+    $('transfer-page').textContent = `第 ${transferPage} / ${pages} 页，共 ${filtered.length} 项`;
+    const size = n => n ? fmtSize(n) : '0 B';
+    const live = transfers.filter(active);
+    const rate = kind => size(live.reduce((sum, t) => sum + (direction(t) === kind ? t.speed : 0), 0)) + '/s';
+    $('transfer-stats').textContent = `进行中 ${live.length} · 等待续传 ${transfers.filter(t => t.status === 'waiting').length} · 上传 ${rate('upload')} · 下载 ${rate('download')}`;
+    const labels = { active:'传输中', receiving:'接收分块', waiting:'等待续传', verifying:'校验中', done:'已完成', failed:'失败', cancelled:'已中断', 'client-done':'手机确认完成', 'client-failed':'手机报告失败', 'client-retry':'手机等待重试' };
+    const expanded = new Set(Array.from($('transfers').querySelectorAll('details[open]'), e => e.dataset.task));
+    $('transfers').innerHTML = filtered.slice((transferPage - 1) * 6, transferPage * 6).map(t => {
+        const percent = t.status === 'done' ? 100 : t.total ? Math.min(100, Math.floor(100 * t.bytes / t.total)) : null;
+        const detail = size(t.bytes) + (t.total == null ? '' : ' / ' + size(t.total));
+        const speed = active(t) && t.speed > 0 ? ' · ' + size(t.speed) + '/s' : '';
+        const confirmed = t.status === 'receiving' && t.confirmed != null ? `<small>已确认可续传：${size(t.confirmed)}</small>` : '';
+        const progress = percent == null ? '' : ` value="${percent}"`;
+        const history = (t.history || []).map(h => `<small>${fmtTime(h.at)} · ${labels[h.status] || '-'} · ${size(h.bytes)}${h.reason ? ' · ' + escapeHtml(h.reason) : ''}</small>`).join('');
+        const cause = { network:'网络中断', source:'源文件不可读或已变更', storage:'手机保存失败', permission:'权限不足', certificate:'证书校验失败', server:'服务器返回错误', other:'未完成' };
+        const phone = t.client ? '<small>手机报告：' + (t.client.state === 'done' ? (t.kind === 'download' ? '已保存' : '上传完成') :
+            (t.client.state === 'retry' ? '等待重试' : '失败') + ' · ' + (cause[t.client.cause] || '未完成')) + '</small>' : '';
+        return `<tr><td>${escapeHtml(t.name)}<small>${t.kind === 'download' ? '下载' : t.kind === 'chunk' ? '分块上传' : '上传'}</small></td>
+            <td>${escapeHtml(t.actor)}<small style="overflow-wrap:anywhere;user-select:all">${escapeHtml(t.id)}</small>${phone}</td><td>${detail}${speed}<progress aria-label="传输进度" max="100"${progress}></progress>${confirmed}</td>
+            <td class="${escapeHtml(t.status)}">${t.status === 'done' && t.kind === 'download' ? '已发送' : labels[t.status] || '-'}${percent == null ? '' : ' ' + percent + '%'}<small>第 ${Number(t.attempts) || 1} 次</small>${t.lastError ? '<small>最近异常：' + escapeHtml(t.lastError) + '</small>' : ''}</td><td>${fmtTime(t.updated)}${history ? `<details data-task="${escapeHtml(t.id)}"${expanded.has(t.id) ? ' open' : ''}><summary>传输历史</summary>${history}</details>` : ''}</td></tr>`;
+    }).join('') || '<tr><td colspan="5" class="muted">暂无匹配的传输任务。</td></tr>';
+}
+let storageRequest = 0;
+async function loadStorage() {
+    const request = ++storageRequest;
+    const token = state.token;
+    if (!token || document.hidden) return;
+    try {
+        const volumes = await api('/api/admin/storage', { headers: headers(), cache: 'no-store' });
+        if (token !== state.token || request !== storageRequest) return;
+        $('storage-list').innerHTML = volumes.map(v => {
+            const label = escapeHtml(v.name);
+            if (!v.total || v.free == null) return `<div class="storage-line"><strong>${label}</strong><span>容量不可用</span></div>`;
+            const used = Math.max(0, Math.min(100, 100 - v.free * 100 / v.total));
+            return `<div class="storage-line${v.low ? ' low' : ''}"><strong>${label}</strong>
+                <progress aria-label="磁盘已用比例" value="${used}" max="100"></progress>
+                <small>可用 ${v.free ? fmtSize(v.free) : '0 B'} / 总计 ${fmtSize(v.total)}</small>
+                <span>${v.low ? '空间不足' : '已用 ' + used.toFixed(1) + '%'}</span></div>`;
+        }).join('') || '暂无共享目录';
+        $('storage-time').textContent = new Date().toLocaleTimeString();
+    } catch {
+        if (request === storageRequest) {
+            $('storage-time').textContent = '';
+            $('storage-list').textContent = '无法获取磁盘容量';
+        }
+    }
+}
+$('storage-refresh').onclick = loadStorage;
+document.addEventListener('visibilitychange', loadStorage);
+setInterval(loadStorage, 30000);
+
+async function loadTransfers() {
+    if (transferBusy || !state.token || document.hidden) return;
+    transferBusy = true;
+    const token = state.token;
+    try {
+        const data = await api('/api/admin/transfers', { headers: headers(), cache: 'no-store' });
+        if (token === state.token) transfers = data;
+        renderTransfers();
+    } catch {
+        transfers = [];
+        renderTransfers();
+        $('transfer-stats').textContent = '无法获取传输状态';
+    } finally { transferBusy = false; }
+}
+for (const key of ['transfer-kind', 'transfer-status', 'transfer-filter']) {
+    $(key).oninput = () => { transferPage = 1; renderTransfers(); };
+}
+$('transfer-prev').onclick = () => { transferPage--; renderTransfers(); };
+$('transfer-next').onclick = () => { transferPage++; renderTransfers(); };
+$('transfer-refresh').onclick = loadTransfers;
+document.addEventListener('visibilitychange', loadTransfers);
+setInterval(loadTransfers, 3000);
+renderTransfers();
 
 async function loadLogs() {
     const params = new URLSearchParams({

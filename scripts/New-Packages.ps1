@@ -85,15 +85,22 @@ try {
     }
 
     Step "Create install package"
+    if ($Runtime -eq "win-x64" -and $env:OS -eq "Windows_NT") {
+        & (Join-Path $publishDir "LanFileServer.exe") --check-storage
+        if ($LASTEXITCODE -ne 0) { throw "Published SQLite smoke test failed." }
+    }
     New-Item -ItemType Directory -Path (Join-Path $installStage "App") -Force | Out-Null
     Copy-Item -Path (Join-Path $publishDir "*") -Destination (Join-Path $installStage "App") -Recurse -Force
     Copy-RequiredItem (Join-Path $repoRoot "installer") (Join-Path $installStage "installer")
     Copy-RequiredItem (Join-Path $repoRoot "LanFileServer.Setup.cmd") $installStage
+    Copy-RequiredItem (Join-Path $repoRoot "LanFileServer.Update.cmd") $installStage
     Copy-RequiredItem (Join-Path $repoRoot "LanFileServer.Uninstall.cmd") $installStage
     Copy-RequiredItem (Join-Path $repoRoot "README.md") $installStage
+    Copy-RequiredItem (Join-Path $repoRoot "LICENSE") $installStage
     Copy-RequiredItem (Join-Path $repoRoot "CHANGELOG.md") $installStage
     New-Item -ItemType Directory -Path (Join-Path $installStage "docs") -Force | Out-Null
     Copy-RequiredItem (Join-Path $repoRoot "docs\PUBLIC_DEPLOYMENT.md") (Join-Path $installStage "docs")
+    Copy-RequiredItem (Join-Path $repoRoot "docs\MAINTENANCE.md") (Join-Path $installStage "docs")
     Copy-RequiredItem (Join-Path $repoRoot "docs\PORTABLE_SERVER.md") (Join-Path $installStage "docs")
     Compress-Archive -Path (Join-Path $installStage "*") -DestinationPath $InstallZip -Force
 
@@ -107,6 +114,7 @@ try {
         "appsettings.json",
         "AccessPolicy.cs",
         "AppPaths.cs",
+        "AuditLogStore.cs",
         "CertificateHelpers.cs",
         "CHANGELOG.md",
         "DesktopLauncher.cs",
@@ -119,6 +127,7 @@ try {
         "LanFileServer.Package.cmd",
         "LanFileServer.Publish.cmd",
         "LanFileServer.Setup.cmd",
+        "LanFileServer.Update.cmd",
         "LanFileServer.Uninstall.cmd",
         "LanFileServerEndpoints.cs",
         "LanFileServerStartup.cs",
@@ -129,6 +138,13 @@ try {
         "QrCodeHelpers.cs",
         "README.md",
         "ReverseProxyConfigGenerator.cs",
+        "ResumableUploads.cs",
+        "TransferMonitor.cs",
+        "TransferHistory.cs",
+        "GuestPickup.cs",
+        "GuestRadio.cs",
+        "LICENSE",
+        "StorageCapacity.cs",
         "SecurityHelpers.cs",
         "ServerEventHub.cs",
         "ServerStore.cs",
@@ -177,8 +193,10 @@ try {
         $installEntries = Get-ZipEntryNames $installArchive
         $devEntries = Get-ZipEntryNames $devArchive
 
-        if (-not ($installEntries -contains "App/LanFileServer.exe")) {
-            throw "Install package is missing App/LanFileServer.exe"
+        foreach ($item in @("App/LanFileServer.exe", "LanFileServer.Update.cmd", "installer/Update-LanFileServer.ps1", "installer/Recovery.ps1", "docs/MAINTENANCE.md", "LICENSE")) {
+            if ($installEntries -notcontains $item) {
+                throw "Install package is missing $item"
+            }
         }
 
         if (-not ($devEntries -contains "scripts/New-Packages.ps1")) {

@@ -74,7 +74,7 @@ public sealed class ServerConfig
     /// <summary>Temporary links created for short-lived file sharing.</summary>
     public List<TempShare> TempShares { get; set; } = new();
 
-    /// <summary>Recent audit log entries for administration and file access.</summary>
+    /// <summary>仅用于兼容旧 JSON。首次成功导入 SQLite 后该列表保持为空。</summary>
     public List<AccessLogEntry> AccessLogs { get; set; } = new();
 }
 
@@ -436,6 +436,9 @@ public sealed class FileSelection
 
     /// <summary>Absolute physical path used only for direct Explorer context-menu shares.</summary>
     public string? PhysicalPath { get; set; }
+
+    /// <summary>新分享授权时的项目类型；旧记录为 null。不允许文件被替换成目录后扩大分享范围。</summary>
+    public bool? DirectoryAtCreation { get; set; }
 }
 
 /// <summary>A compact audit entry for file access, pairing, and administrative changes.</summary>

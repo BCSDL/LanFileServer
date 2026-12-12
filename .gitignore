@@ -13,6 +13,9 @@ LanFileServer-Dev.zip
 
 # Local configuration and secrets
 lanfileserver.config.json
+lanfileserver.audit.db*
+transfer-history.db*
+.playwright-cli/
 key-*.xml
 instance.lock
 *.pfx

@@ -12,6 +12,144 @@ namespace LanFileServer.Tests;
 public sealed partial class CoreBehaviorTests
 {
     [Fact]
+    public void Audit_MigratesOnceAndDoesNotRewriteConfiguration()
+    {
+        using var temp = new TransferDirectory();
+        var first = new ServerStore(AppContext.BaseDirectory);
+        var legacy = first.Snapshot();
+        DateTime time = DateTime.UtcNow;
+        legacy.AccessLogs.Add(new AccessLogEntry
+        {
+            LogId = "legacy",
+            ActorName = "手机 Android",
+            Target = "报告 50%_01",
+            Time = time
+        });
+        string original = System.Text.Json.JsonSerializer.Serialize(legacy);
+        File.WriteAllText(first.ConfigPath, original);
+        var store = new ServerStore(AppContext.BaseDirectory);
+        Assert.Empty(store.Snapshot().AccessLogs);
+        Assert.DoesNotContain("legacy", File.ReadAllText(first.ConfigPath));
+        Assert.Single(store.Audit.Search().Items);
+
+        // 模拟事务已提交，而启动进程尚未来得及替换 JSON。
+        File.WriteAllText(first.ConfigPath, original);
+        store = new ServerStore(AppContext.BaseDirectory);
+        Assert.Equal(1, store.Audit.Search().Total);
+        var config = File.ReadAllBytes(store.ConfigPath);
+        var backup = File.ReadAllBytes(store.ConfigPath + ".bak");
+        store.AddLog(new Microsoft.AspNetCore.Http.DefaultHttpContext().Request, new AuthContext(), "list", "/", "ok");
+        Assert.Equal(config, File.ReadAllBytes(store.ConfigPath));
+        Assert.Equal(backup, File.ReadAllBytes(store.ConfigPath + ".bak"));
+        var restarted = new ServerStore(AppContext.BaseDirectory);
+        Assert.Equal(2, restarted.Audit.Search().Total);
+        var result = restarted.Audit.Search(client: "android", id: "LEGACY", path: "50%_", fromUtc: time, toUtc: time);
+        Assert.Equal("legacy", Assert.Single(result.Items).LogId);
+        Assert.Empty(restarted.Audit.Search(path: "50__").Items);
+    }
+
+    [Fact]
+    public void Audit_UnavailableDatabaseLeavesLegacyJsonIntact()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var config = store.Snapshot();
+        config.AccessLogs.Add(new AccessLogEntry { LogId = "preserve" });
+        string original = System.Text.Json.JsonSerializer.Serialize(config);
+        File.WriteAllText(store.ConfigPath, original);
+        Directory.CreateDirectory(Path.Combine(AppPaths.ConfigDirectory, "lanfileserver.audit.db"));
+        Assert.Throws<Microsoft.Data.Sqlite.SqliteException>(() => new ServerStore(AppContext.BaseDirectory));
+        Assert.Equal(original, File.ReadAllText(store.ConfigPath));
+    }
+
+    [Fact]
+    public async Task Audit_RetainsNewestAndPagesConcurrentWrites()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var time = DateTime.UtcNow.AddDays(-1);
+        store.Audit.Append(Enumerable.Range(0, 2001).Select(i => new AccessLogEntry
+        {
+            Time = time.AddTicks(i),
+            LogId = $"event-{i}",
+            Target = "old"
+        }));
+        Assert.Equal(2000, store.Audit.Search().Total);
+        Assert.Equal("event-1", store.Audit.Search(10, 200).Items.Last().LogId);
+        await Task.WhenAll(Enumerable.Range(1, 12).Select(i => Task.Run(() =>
+            store.AddLog(new Microsoft.AspNetCore.Http.DefaultHttpContext().Request,
+                new AuthContext { ActorId = "mobile" }, "list", $"/{i}", "ok"))));
+        await using var app = await StartLoopbackAsync(store);
+        using var http = LoopbackClient(app);
+        http.DefaultRequestHeaders.Authorization = new("Bearer", store.AdminToken);
+        var result = await http.GetFromJsonAsync<PagedResult<AccessLogEntry>>("/api/admin/logs/search?client=MOBILE&pageSize=5&page=3");
+        Assert.Equal(12, result!.Total);
+        Assert.Equal(3, result.TotalPages);
+        Assert.Equal(2, result.Items.Count);
+        Assert.Equal(2000, store.Audit.Search().Total);
+    }
+
+    [Theory]
+    [InlineData("download")]
+    [InlineData("view")]
+    [InlineData("stream")]
+    public async Task Resume_UsesListingVersionAndRestartsOnChange(string route)
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var root = store.AddRoot(new AddRootRequest { Path = temp.Data, Name = "reports" });
+        string path = temp.Create("resume.txt", "abcdefghij");
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddHours(-1));
+        await using var app = await StartLoopbackAsync(store);
+        using var http = LoopbackClient(app);
+        http.DefaultRequestHeaders.Authorization = new("Bearer", store.AdminToken);
+        string url = $"/api/{route}?rootId={root.Id}&path=%2Fresume.txt";
+        var list = await http.GetFromJsonAsync<FileItem[]>($"/api/files?rootId={root.Id}");
+        string tag = $"\"{Assert.Single(list!).Etag}\"";
+        http.DefaultRequestHeaders.Range = new(4, null);
+        http.DefaultRequestHeaders.IfRange = new(new System.Net.Http.Headers.EntityTagHeaderValue(tag));
+        using var partial = await http.GetAsync(url);
+        Assert.Equal(HttpStatusCode.PartialContent, partial.StatusCode);
+        Assert.Equal(tag, partial.Headers.ETag!.Tag);
+        Assert.Equal("efghij", await partial.Content.ReadAsStringAsync());
+        Assert.NotNull(partial.Content.Headers.LastModified);
+        File.WriteAllText(path, "0123456789");
+        using var replaced = await http.GetAsync(url);
+        Assert.Equal(HttpStatusCode.OK, replaced.StatusCode);
+        Assert.NotEqual(tag, replaced.Headers.ETag!.Tag);
+        Assert.Equal("0123456789", await replaced.Content.ReadAsStringAsync());
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("abcdefghij")]
+    public async Task DownloadMetadata_RequiresAuthAndMatchesGet(string content)
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var root = store.AddRoot(new AddRootRequest { Path = temp.Data, Name = "reports" });
+        temp.Create("test file.txt", content);
+        await using var app = await StartLoopbackAsync(store);
+        using var http = LoopbackClient(app);
+        string url = $"/api/download?rootId={root.Id}&path=%2Ftest%20file.txt";
+        using var denied = await http.SendAsync(new HttpRequestMessage(HttpMethod.Head, url));
+        Assert.Equal(HttpStatusCode.Unauthorized, denied.StatusCode);
+        http.DefaultRequestHeaders.Authorization = new("Bearer", store.AdminToken);
+        using var head = await http.SendAsync(new HttpRequestMessage(HttpMethod.Head, url));
+        Assert.Equal(HttpStatusCode.OK, head.StatusCode);
+        Assert.Empty(await head.Content.ReadAsByteArrayAsync());
+        Assert.Equal(content.Length, head.Content.Headers.ContentLength);
+        Assert.NotNull(head.Headers.ETag);
+        Assert.True(head.Headers.CacheControl!.NoStore);
+        using var full = await http.GetAsync(url);
+        Assert.Equal(content, await full.Content.ReadAsStringAsync());
+        Assert.Equal(head.Headers.ETag, full.Headers.ETag);
+        http.DefaultRequestHeaders.Range = new(content.Length + 5, null);
+        using var invalid = await http.GetAsync(url);
+        Assert.Equal(HttpStatusCode.RequestedRangeNotSatisfiable, invalid.StatusCode);
+    }
+
+    [Fact]
     public async Task PairingAndSharedDirectory_SurviveStoreRestart()
     {
         using var temp = new TransferDirectory();
@@ -23,7 +161,7 @@ public sealed partial class CoreBehaviorTests
         string fingerprint;
         await using (var app = await StartLoopbackAsync(store))
         {
-            using var http = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
+            using var http = LoopbackClient(app);
             http.DefaultRequestHeaders.Authorization = new("Bearer", admin);
             using var start = await http.PostAsync("/api/admin/pairing/start", null);
             start.EnsureSuccessStatusCode();
@@ -52,12 +190,59 @@ public sealed partial class CoreBehaviorTests
         Assert.Equal(admin, restarted.AdminToken);
         Assert.Equal(fingerprint, CertificateHelpers.GetHttpsCertificateInfo(restarted).FingerprintSha256);
         await using var next = await StartLoopbackAsync(restarted);
-        using var client = new HttpClient { BaseAddress = new Uri(next.Urls.Single()) };
+        using var client = LoopbackClient(next);
         client.DefaultRequestHeaders.Authorization = new("Bearer", clientToken);
         var files = await client.GetFromJsonAsync<FileItem[]>($"/api/files?rootId={root.Id}");
         var file = Assert.Single(files!);
         Assert.Equal("result 01.txt", file.Name);
         Assert.Equal(Permissions.ReadOnly, file.Permission);
+    }
+
+    [Fact]
+    public async Task ReadOnlyMobileClient_CanPagePreviewAndSaveEscapedNames()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var root = store.AddRoot(new AddRootRequest { Path = temp.Data, Name = "reports", Permission = Permissions.ReadOnly });
+        const string name = "报告 01 #50% & A+B.txt";
+        const string contents = "分析结果 2026";
+        temp.Create(name, contents);
+        for (int i = 0; i < 50; i++)
+        {
+            temp.Create($"small-{i}.txt", "x");
+        }
+
+        var ticket = store.CreatePairTicket(TimeSpan.FromMinutes(2));
+        var pending = store.CreatePairRequest(new PairRequest
+        {
+            PairCode = ticket.PairCode,
+            ClientId = "harmony-test",
+            ClientName = "鸿蒙设备"
+        });
+        var approved = store.ApprovePairRequest(pending.RequestId, Permissions.ReadOnly);
+        await using var app = await StartLoopbackAsync(store);
+        using var client = LoopbackClient(app);
+        client.DefaultRequestHeaders.Authorization = new("Bearer", approved!.IssuedToken);
+        const string listing = "/api/files?paged=true&pageSize=50";
+        var roots = await client.GetFromJsonAsync<PagedResult<FileItem>>(listing + "&page=1&sort=name&direction=asc");
+        var folder = Assert.Single(roots!.Items);
+        Assert.Equal(root.Id, folder.RootId);
+        Assert.Equal("folder", folder.Type);
+        var page = await client.GetFromJsonAsync<PagedResult<FileItem>>(
+            $"{listing}&page=2&sort=size&direction=asc&rootId={folder.RootId}&path={Uri.EscapeDataString(folder.Path)}");
+        Assert.Equal(2, page!.TotalPages);
+        var item = Assert.Single(page.Items);
+        Assert.Equal(name, item.Name);
+        Assert.Equal(Permissions.ReadOnly, item.Permission);
+        var query = $"rootId={item.RootId}&path={Uri.EscapeDataString(item.Path)}";
+        var preview = await client.GetFromJsonAsync<TextPreview>($"/api/preview/text?maxChars=16384&{query}");
+        Assert.Equal(contents, preview!.Text);
+        foreach (var route in new[] { "view", "download" })
+        {
+            var data = await client.GetByteArrayAsync($"/api/{route}?{query}");
+            Assert.Equal(item.Size, data.LongLength);
+            Assert.Equal(contents, System.Text.Encoding.UTF8.GetString(data));
+        }
     }
 
     [Fact]
@@ -221,6 +406,69 @@ public sealed partial class CoreBehaviorTests
     }
 
     [Fact]
+    public async Task Pickup_FileCannotBecomeDirectoryAfterCreation()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var path = temp.Create("report", "sample");
+        var share = store.CreateTempShareForPath(path, null, 10);
+        File.Delete(path);
+        Directory.CreateDirectory(path);
+        await using var app = await StartLoopbackAsync(store);
+        using var client = LoopbackClient(app);
+        foreach (var action in new[] { "download", "download-all" })
+        {
+            using var response = await client.GetAsync($"/share/{share.Id}/{action}?key={share.Key}&item=0");
+            Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        }
+        Assert.Equal(0, share.DownloadCount);
+    }
+
+    [Fact]
+    public async Task GuestPickup_OnlySelectedItemsAndFinishedResponsesCount()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var share = store.CreateTempShareForPaths([temp.Create("a b.txt", "first"), temp.Create("two.txt", "second")], null, 10);
+        await using var app = await StartLoopbackAsync(store);
+        using var publicClient = LoopbackClient(app);
+        using var admin = LoopbackClient(app);
+        admin.DefaultRequestHeaders.Authorization = new("Bearer", store.AdminToken);
+        string pickup = $"/api/admin/temp-shares/{share.Id}/pickup";
+        string page = $"/share/{share.Id}";
+        string download = $"{page}/download?key={share.Key}&item=";
+        Assert.Equal(HttpStatusCode.Unauthorized, (await publicClient.PostAsync(pickup, null)).StatusCode);
+        (await admin.PostAsync(pickup, null)).EnsureSuccessStatusCode();
+        Assert.Equal(HttpStatusCode.Conflict, (await admin.PostAsync(pickup, null)).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await admin.PutAsync(pickup + "?address=127.0.0.1", null)).StatusCode);
+        var local = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
+            .SelectMany(n => n.GetIPProperties().UnicastAddresses).Select(a => a.Address)
+            .FirstOrDefault(ip => ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && !IPAddress.IsLoopback(ip));
+        if (local != null)
+        {
+            (await admin.PutAsync(pickup + "?address=" + local, null)).EnsureSuccessStatusCode();
+            Assert.True(store.GuestPickup.Allows(local, page));
+            Assert.False(store.GuestPickup.Allows(local, page + "-other/download"));
+            Assert.False(store.GuestPickup.Allows(local, "/api/device"));
+            Assert.False(store.GuestPickup.Allows(local.MapToIPv6(), "/admin"));
+        }
+        using var landing = await publicClient.GetAsync($"{page}?key={share.Key}");
+        Assert.True(landing.Headers.CacheControl!.NoStore);
+        Assert.DoesNotContain(temp.Data, await landing.Content.ReadAsStringAsync());
+        Assert.Equal(HttpStatusCode.Unauthorized, (await publicClient.GetAsync(download + "2")).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await publicClient.GetAsync(download + "0&path=/other")).StatusCode);
+        Assert.Equal(0, share.DownloadCount);
+        Assert.Equal("first", await publicClient.GetStringAsync(download + "0"));
+        Assert.Equal("first", await publicClient.GetStringAsync(download + "0"));
+        Assert.Equal(1, store.GuestPickup.Read(share.Id)!.Delivered);
+        (await publicClient.GetAsync($"{page}/download-all?key={share.Key}")).EnsureSuccessStatusCode();
+        Assert.Equal(2, store.GuestPickup.Read(share.Id)!.Delivered);
+        (await admin.DeleteAsync(pickup)).EnsureSuccessStatusCode();
+        Assert.Null(store.GuestPickup.Read(share.Id));
+        Assert.Throws<InvalidOperationException>(() => store.CreateTempShareForPath(store.ConfigPath, null, 10));
+    }
+
+    [Fact]
     public async Task ShareSelection_DownloadsOnlyCheckedFilesAndConsumesOneUse()
     {
         using var temp = new TransferDirectory();
@@ -229,7 +477,7 @@ public sealed partial class CoreBehaviorTests
             [temp.Create("一 号.txt", "first"), temp.Create("two.txt", "second"), temp.Create("3.png", "third")],
             null, 10, maxDownloads: 1);
         await using var app = await StartLoopbackAsync(store);
-        using var http = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
+        using var http = LoopbackClient(app);
         string url = $"/share/{share.Id}/download-selected?key={share.Key}";
         using var invalid = await http.PostAsync(url, Selection("0", "99"));
         Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
@@ -260,7 +508,7 @@ public sealed partial class CoreBehaviorTests
         await File.WriteAllBytesAsync(path, data);
         var share = store.CreateTempShareForPaths([path, temp.Create("last.txt", "last")], "reports", 10);
         await using var app = await StartLoopbackAsync(store);
-        using var http = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
+        using var http = LoopbackClient(app);
         using var result = await http.GetAsync($"/share/{share.Id}/download-all?key={share.Key}");
         result.EnsureSuccessStatusCode();
         using var zip = new ZipArchive(await result.Content.ReadAsStreamAsync(), ZipArchiveMode.Read);
@@ -282,7 +530,7 @@ public sealed partial class CoreBehaviorTests
         var share = store.CreateTempShareForPaths(
             [temp.Create("present.txt", "text"), Path.Combine(temp.Data, "gone.txt")], "files", 10);
         await using var app = await StartLoopbackAsync(store);
-        using var http = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
+        using var http = LoopbackClient(app);
         using var result = await http.GetAsync($"/share/{share.Id}/download-all?key={share.Key}");
         Assert.Equal(HttpStatusCode.NotFound, result.StatusCode);
         Assert.Equal(0, share.DownloadCount);
@@ -296,7 +544,7 @@ public sealed partial class CoreBehaviorTests
         var root = store.AddRoot(new AddRootRequest { Path = temp.Data, Name = "reports" });
         string target = temp.Create("old.txt", "original");
         await using var app = await StartLoopbackAsync(store);
-        using var http = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
+        using var http = LoopbackClient(app);
         http.DefaultRequestHeaders.Authorization = new("Bearer", store.AdminToken);
         string url = $"/api/upload?rootId={root.Id}";
         using var duplicate = new MultipartFormDataContent
@@ -333,7 +581,7 @@ public sealed partial class CoreBehaviorTests
         var request = store.CreatePairRequest(new PairRequest { ClientId = "mobile", PairCode = ticket.PairCode });
         var approved = store.ApprovePairRequest(request.RequestId, Permissions.ReadOnly)!;
         await using var app = await StartLoopbackAsync(store);
-        using var http = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
+        using var http = LoopbackClient(app);
         http.DefaultRequestHeaders.Authorization = new("Bearer", approved.IssuedToken);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         using var response = await http.GetAsync("/api/events", HttpCompletionOption.ResponseHeadersRead, timeout.Token);
@@ -346,16 +594,376 @@ public sealed partial class CoreBehaviorTests
         Assert.DoesNotContain("device.updated", events);
     }
 
-    private static async Task<WebApplication> StartLoopbackAsync(ServerStore store)
+    private static string Hash(byte[] bytes) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+
+    private static async Task<HttpResponseMessage> ChunkAsync(HttpClient http, string url, long offset, byte[] bytes,
+        bool finish = false, string? digest = null)
+    {
+        using var message = new HttpRequestMessage(finish ? HttpMethod.Post : HttpMethod.Put, finish ? url + "/complete" : url);
+        message.Headers.Add("X-Content-SHA256", digest ?? Hash(bytes));
+        message.Headers.Add("Upload-Offset", offset.ToString());
+        if (!finish)
+        {
+            message.Content = new ByteArrayContent(bytes);
+        }
+        return await http.SendAsync(message);
+    }
+
+    [Fact]
+    public async Task ResumableUpload_RestartReplayAndIntegrity()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var root = store.AddRoot(new AddRootRequest { Path = temp.Data, Permission = Permissions.ReadWrite });
+        byte[] first = new byte[ResumableUploads.ChunkBytes];
+        Random.Shared.NextBytes(first);
+        byte[] all = [.. first, 4, 5];
+        var start = new { rootId = root.Id, path = "/", name = "分块 1.bin", size = all.Length };
+        string url = $"/api/uploads/{Guid.NewGuid()}";
+        await using (var app = await StartLoopbackAsync(store))
+        {
+            using var http = LoopbackClient(app);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await http.PostAsJsonAsync(url, start)).StatusCode);
+            http.DefaultRequestHeaders.Authorization = new("Bearer", store.AdminToken);
+            (await http.PostAsJsonAsync(url, start)).EnsureSuccessStatusCode();
+            Assert.Equal(HttpStatusCode.BadRequest, (await ChunkAsync(http, url, 0, [1])).StatusCode);
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, (await ChunkAsync(http, url, 0, first, digest: Hash([]))).StatusCode);
+            (await ChunkAsync(http, url, 0, first)).EnsureSuccessStatusCode();
+            Assert.Equal(HttpStatusCode.Conflict, (await ChunkAsync(http, url, 0, first)).StatusCode);
+            Assert.Empty((await http.GetFromJsonAsync<FileItem[]>($"/api/files?rootId={root.Id}"))!);
+            Assert.Single(Directory.GetFiles(temp.Data, "*.part"));
+        }
+        var restarted = new ServerStore(AppContext.BaseDirectory);
+        await using var next = await StartLoopbackAsync(restarted);
+        using var client = LoopbackClient(next);
+        client.DefaultRequestHeaders.Authorization = new("Bearer", restarted.AdminToken);
+        var open = await client.PostAsJsonAsync(url, start);
+        var state = await open.Content.ReadFromJsonAsync<System.Text.Json.JsonElement>();
+        Assert.Equal(first.Length, state.GetProperty("offset").GetInt64());
+        Assert.Equal(HttpStatusCode.Conflict, (await ChunkAsync(client, url, 0, all, true)).StatusCode);
+        (await ChunkAsync(client, url, first.Length, [4, 5])).EnsureSuccessStatusCode();
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await ChunkAsync(client, url, 0, first, true)).StatusCode);
+        Assert.False(File.Exists(Path.Combine(temp.Data, start.name)));
+        (await ChunkAsync(client, url, 0, all, true)).EnsureSuccessStatusCode();
+        (await ChunkAsync(client, url, 0, all, true)).EnsureSuccessStatusCode();
+        Assert.Equal(all, File.ReadAllBytes(Path.Combine(temp.Data, start.name)));
+        Assert.Empty(Directory.GetFiles(temp.Data, "*.part"));
+        Assert.Equal(HttpStatusCode.Conflict, (await client.PostAsJsonAsync($"/api/uploads/{Guid.NewGuid()}", start)).StatusCode);
+        var snapshot = await client.GetFromJsonAsync<TransferMonitor.Activity[]>("/api/admin/transfers");
+        Assert.Contains(snapshot!, x => x.Status == "done" && x.Bytes == all.Length);
+        var task = Assert.Single(snapshot!, x => url.EndsWith(x.Id.ToString(), StringComparison.Ordinal));
+        Assert.Equal(2, task.Attempts);
+        Assert.Contains(task.History!, h => h.Status == "failed" && h.Reason!.Contains("校验", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task UploadSessions_IsolateOwnersAndRecheckGrants()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var root = store.AddRoot(new AddRootRequest { Path = temp.Data, Permission = Permissions.ReadWrite });
+        var ticket = store.CreatePairTicket(TimeSpan.FromMinutes(2));
+        var request = store.CreatePairRequest(new PairRequest { ClientId = "mobile", PairCode = ticket.PairCode });
+        var approved = store.ApprovePairRequest(request.RequestId, Permissions.ReadWrite)!;
+        await using var app = await StartLoopbackAsync(store);
+        using var http = LoopbackClient(app);
+        http.DefaultRequestHeaders.Authorization = new("Bearer", approved.IssuedToken);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await http.GetAsync("/api/admin/transfers")).StatusCode);
+        string url = $"/api/uploads/{Guid.NewGuid()}";
+        var start = new { rootId = root.Id, path = "/", name = "empty.txt", size = 0 };
+        (await http.PostAsJsonAsync(url, start)).EnsureSuccessStatusCode();
+        http.DefaultRequestHeaders.Authorization = new("Bearer", store.AdminToken);
+        Assert.Equal(HttpStatusCode.NotFound, (await http.PostAsJsonAsync(url, start)).StatusCode);
+        http.DefaultRequestHeaders.Authorization = new("Bearer", approved.IssuedToken);
+        store.UpdateRoot(root.Id, new UpdateRootRequest { Permission = Permissions.ReadOnly });
+        Assert.Equal(HttpStatusCode.Forbidden, (await ChunkAsync(http, url, 0, [], true)).StatusCode);
+        (await http.DeleteAsync(url)).EnsureSuccessStatusCode();
+        Assert.Empty(Directory.GetFiles(temp.Data));
+        http.DefaultRequestHeaders.Authorization = new("Bearer", store.AdminToken);
+        (await http.PostAsJsonAsync(url, start)).EnsureSuccessStatusCode();
+        (await ChunkAsync(http, url, 0, [], true)).EnsureSuccessStatusCode();
+        Assert.Equal(0, new FileInfo(Path.Combine(temp.Data, start.name)).Length);
+        var bad = new { rootId = root.Id, path = "/", name = "../test", size = 1 };
+        Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsJsonAsync(url, bad)).StatusCode);
+        var large = new { rootId = root.Id, path = "/", name = "large", size = long.MaxValue };
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, (await http.PostAsJsonAsync($"/api/uploads/{Guid.NewGuid()}", large)).StatusCode);
+    }
+
+    [Fact]
+    public void Monitor_StalledRequestDoesNotBecomeAResumableWaitOrKeepStaleSpeed()
+    {
+        var monitor = new TransferMonitor();
+        var id = Guid.NewGuid();
+        var start = DateTimeOffset.UtcNow;
+        monitor.Report(id, "chunk", "client", "f", 0, 200, "receiving", start, 0);
+        monitor.Report(id, "chunk", "client", "f", 100, 200, "receiving", start.AddSeconds(1), 0);
+        Assert.Equal(100d, Assert.Single(monitor.Snapshot(start.AddSeconds(2))).Speed);
+        var stalled = Assert.Single(monitor.Snapshot(start.AddMinutes(1)));
+        Assert.Equal("receiving", stalled.Status);
+        Assert.Equal(0d, stalled.Speed);
+        monitor.Report(id, "chunk", "client", "f", 200, 200, "active", start.AddMinutes(2), 200);
+        var waiting = Assert.Single(monitor.Snapshot(start.AddMinutes(3)));
+        Assert.Equal("waiting", waiting.Status);
+        Assert.Equal(200L, waiting.Confirmed);
+    }
+
+    [Fact]
+    public async Task Monitor_PartialChunkIsVisibleButNeverAResumeCheckpoint()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var root = store.AddRoot(new AddRootRequest { Path = temp.Data, Permission = Permissions.ReadWrite });
+        await using var app = await StartLoopbackAsync(store);
+        using var http = LoopbackClient(app);
+        http.DefaultRequestHeaders.Authorization = new("Bearer", store.AdminToken);
+        var url = $"/api/uploads/{Guid.NewGuid()}";
+        byte[] bytes = new byte[256 * 1024];
+        var start = new { rootId = root.Id, path = "/", name = "slow.bin", size = bytes.Length };
+        (await http.PostAsJsonAsync(url, start)).EnsureSuccessStatusCode();
+        using var body = new GatedChunk(bytes);
+        using var request = new HttpRequestMessage(HttpMethod.Put, url) { Content = body };
+        request.Headers.Add("Upload-Offset", "0");
+        request.Headers.Add("X-Content-SHA256", Hash([1]));
+        var sending = http.SendAsync(request);
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            TransferMonitor.Activity row;
+            do
+            {
+                await Task.Delay(25, timeout.Token);
+                row = Assert.Single((await http.GetFromJsonAsync<TransferMonitor.Activity[]>("/api/admin/transfers", timeout.Token))!);
+            } while (row.Status != "receiving" || row.Bytes == 0);
+            Assert.InRange(row.Bytes, 1, bytes.Length / 2);
+            Assert.Equal(0L, row.Confirmed);
+        }
+        finally
+        {
+            body.Continue.TrySetResult();
+            await sending;
+        }
+        using var rejected = await sending;
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, rejected.StatusCode);
+        var failed = Assert.Single(store.Transfers.Snapshot());
+        Assert.Equal("failed", failed.Status);
+        Assert.Equal(0L, failed.Bytes);
+        Assert.Equal(0L, failed.Confirmed);
+        (await ChunkAsync(http, url, 0, bytes)).EnsureSuccessStatusCode();
+        Assert.Equal(bytes.Length, Assert.Single(store.Transfers.Snapshot()).Confirmed);
+    }
+
+    private sealed class GatedChunk(byte[] bytes) : HttpContent
+    {
+        internal readonly TaskCompletionSource Continue = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        protected override bool TryComputeLength(out long length)
+        {
+            length = bytes.Length;
+            return true;
+        }
+
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            int half = bytes.Length / 2;
+            await stream.WriteAsync(bytes.AsMemory(0, half));
+            await stream.FlushAsync();
+            await Continue.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            await stream.WriteAsync(bytes.AsMemory(half));
+        }
+    }
+
+    [Fact]
+    public async Task Monitor_TracksRangesAndLegacyUploadsWithoutRecordingPaths()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var root = store.AddRoot(new AddRootRequest { Path = temp.Data, Name = "reports" });
+        await using var app = await StartLoopbackAsync(store);
+        using var http = LoopbackClient(app);
+        http.DefaultRequestHeaders.Authorization = new("Bearer", store.AdminToken);
+        using var form = new MultipartFormDataContent { { new StringContent("abcdef"), "files", "test.txt" } };
+        (await http.PostAsync($"/api/upload?rootId={root.Id}", form)).EnsureSuccessStatusCode();
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"/api/download?rootId={root.Id}&path=/test.txt");
+        request.Headers.Range = new(3, null);
+        using var response = await http.SendAsync(request);
+        Assert.Equal("def", await response.Content.ReadAsStringAsync());
+        TransferMonitor.Activity[] items = [];
+        for (int attempt = 0; attempt < 30; attempt++)
+        {
+            items = (await http.GetFromJsonAsync<TransferMonitor.Activity[]>("/api/admin/transfers"))!;
+            if (items.Length == 2 && items.All(x => x.Status == "done"))
+            {
+                break;
+            }
+            await Task.Delay(25);
+        }
+        Assert.Contains(items, x => x.Kind == "download" && x.Bytes == 3 && x.Total == 3 && x.Status == "done");
+        Assert.Contains(items, x => x.Kind == "upload" && x.Bytes > 0 && x.Total == x.Bytes && x.Status == "done");
+        Assert.All(items, x => Assert.DoesNotContain(temp.Data, x.Name));
+    }
+
+    [Fact]
+    public async Task CorrelatedDownload_ResumesAcrossRestartAndIsScopedToThePairing()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var root = store.AddRoot(new AddRootRequest { Path = temp.Data, Name = "reports" });
+        var ticket = store.CreatePairTicket(TimeSpan.FromMinutes(2));
+        var pairing = store.CreatePairRequest(new PairRequest { ClientId = "phone", PairCode = ticket.PairCode });
+        var issued = store.ApprovePairRequest(pairing.RequestId, Permissions.ReadOnly)!.IssuedToken;
+        var id = Guid.NewGuid();
+        var url = $"/api/download?rootId={root.Id}&path=/sample.txt";
+        var lookup = $"/api/transfers/download/{id}";
+        async Task<string> ReadRange(HttpClient client, long start, long? end)
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            req.Headers.Range = new(start, end);
+            using var result = await client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.PartialContent, result.StatusCode);
+            return await result.Content.ReadAsStringAsync();
+        }
+        await using (var app = await StartLoopbackAsync(store))
+        {
+            using var http = LoopbackClient(app);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await http.GetAsync(lookup)).StatusCode);
+            http.DefaultRequestHeaders.Authorization = new("Bearer", issued);
+            http.DefaultRequestHeaders.Add("X-Transfer-Id", id.ToString());
+            Assert.Equal(HttpStatusCode.NotFound, (await http.GetAsync(url)).StatusCode);
+            temp.Create("sample.txt", "abcdef");
+            Assert.Equal("abc", await ReadRange(http, 0, 2));
+        }
+        store = new ServerStore(AppContext.BaseDirectory);
+        await using var restarted = await StartLoopbackAsync(store);
+        using var client = LoopbackClient(restarted);
+        client.DefaultRequestHeaders.Authorization = new("Bearer", store.AdminToken);
+        Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync(lookup)).StatusCode);
+        client.DefaultRequestHeaders.Authorization = new("Bearer", issued);
+        client.DefaultRequestHeaders.Add("X-Transfer-Id", id.ToString());
+        Assert.Equal("def", await ReadRange(client, 3, null));
+        var row = await client.GetFromJsonAsync<TransferMonitor.Activity>(lookup);
+        Assert.Equal(id, row!.Id);
+        Assert.Equal((6L, (long?)6, "done", 3, "HTTP 404"), (row.Bytes, row.Total, row.Status, row.Attempts, row.LastError));
+        Assert.Single(store.Transfers.Snapshot());
+        Assert.Contains(row.History!, h => h.Status == "waiting" && h.Bytes == 3);
+        using var outcome = await client.PostAsJsonAsync(lookup + "/outcome", new { state = "failed", attempt = 3, cause = "storage" });
+        outcome.EnsureSuccessStatusCode();
+        using var older = await client.PostAsJsonAsync(lookup + "/outcome", new { state = "retry", attempt = 2, cause = "network" });
+        older.EnsureSuccessStatusCode();
+        var reported = await client.GetFromJsonAsync<TransferMonitor.Activity>(lookup);
+        Assert.Equal("storage", reported!.Client!.Cause);
+        Assert.Contains(reported.History!, h => h.Status == "client-failed" && h.Reason == "手机保存失败");
+        Assert.Equal("done", reported.Status);
+        Assert.Equal(HttpStatusCode.Conflict, (await client.GetAsync(url.Replace("sample.txt", "other.txt"))).StatusCode);
+        client.DefaultRequestHeaders.Remove("X-Transfer-Id");
+        client.DefaultRequestHeaders.Add("X-Transfer-Id", "not-a-guid");
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.GetAsync(url)).StatusCode);
+    }
+
+    [Fact]
+    public async Task DirectoryUpload_ConcurrentCreationAndStorageVisibility()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var root = store.AddRoot(new AddRootRequest { Path = temp.Data, Name = "reports", Permission = Permissions.ReadWrite });
+        var ticket = store.CreatePairTicket(TimeSpan.FromMinutes(2));
+        var pairing = store.CreatePairRequest(new PairRequest { ClientId = "mobile", PairCode = ticket.PairCode });
+        var approved = store.ApprovePairRequest(pairing.RequestId, Permissions.ReadWrite)!;
+        await using var app = await StartLoopbackAsync(store);
+        using var http = LoopbackClient(app);
+        Task<HttpResponseMessage> Create(string path) => http.PostAsJsonAsync("/api/files/directories",
+            new { rootId = root.Id, path = "/", relativePath = path });
+        Assert.Equal(HttpStatusCode.Unauthorized, (await Create("x")).StatusCode);
+        http.DefaultRequestHeaders.Authorization = new("Bearer", approved.IssuedToken);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await http.GetAsync("/api/admin/storage")).StatusCode);
+        var responses = await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Create("一 级/sub/empty")));
+        Assert.All(responses, r => Assert.Equal(HttpStatusCode.NoContent, r.StatusCode));
+        Assert.True(Directory.Exists(Path.Combine(temp.Data, "一 级", "sub", "empty")));
+        temp.Create("existing", "original");
+        Assert.Equal(HttpStatusCode.Conflict, (await Create("existing/folder")).StatusCode);
+        foreach (var path in new[] { "../x", "bad/../x", "bad//x", "/x", @"bad\file", "C:/bad" })
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, (await Create(path)).StatusCode);
+        }
+        Assert.False(Directory.Exists(Path.Combine(temp.Data, "bad")));
+        store.UpdateRoot(root.Id, new UpdateRootRequest { Permission = Permissions.ReadOnly });
+        Assert.Equal(HttpStatusCode.Forbidden, (await Create("blocked")).StatusCode);
+        http.DefaultRequestHeaders.Authorization = new("Bearer", store.AdminToken);
+        var usage = Assert.Single((await http.GetFromJsonAsync<StorageCapacity[]>("/api/admin/storage"))!);
+        Assert.Equal(root.Id, usage.RootId);
+        Assert.True(usage.Total > 0 && usage.Free >= 0);
+        Assert.True(StorageCapacity.Insufficient(temp.Data, long.MaxValue));
+        const long maximum = 1024L * 1024 * 1024 * 1024;
+        if (usage.Total < maximum)
+        {
+            store.UpdateNetworkSecurity(new NetworkSecurityUpdateRequest { MaxUploadBytes = maximum });
+            using var denied = await http.PostAsJsonAsync($"/api/uploads/{Guid.NewGuid()}", new
+            {
+                rootId = root.Id,
+                path = "/",
+                name = "space-test.bin",
+                size = maximum
+            });
+            Assert.Equal(HttpStatusCode.InsufficientStorage, denied.StatusCode);
+            Assert.Empty(Directory.EnumerateFiles(temp.Data, "*.part"));
+        }
+        Assert.True(new StorageCapacity("id", "name", 100, 10).Low);
+        Assert.False(new StorageCapacity("id", "name", 100, 11).Low);
+        Assert.False(new StorageCapacity("id", "name", null, null).Low);
+    }
+
+    private static HttpClient LoopbackClient(WebApplication app)
+    {
+        var store = app.Services.GetRequiredService<ServerStore>();
+        string? pin = store.ListenerCertificate!.FingerprintSha256;
+        var handler = new HttpClientHandler
+        {
+            ServerCertificateCustomValidationCallback = (_, certificate, _, _) =>
+            certificate != null && CertificateHelpers.CertificateFingerprintSha256(certificate) == pin
+        };
+        return new HttpClient(handler) { BaseAddress = new Uri(app.Urls.Single()) };
+    }
+
+    [Fact]
+    public async Task PlainHttp_PairingAndPairedRequestsDeniedButTempDownloadsWork()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var share = store.CreateTempShareForPaths([temp.Create("test.txt", "sample")], "sample", 10);
+        await using var app = await StartLoopbackAsync(store, httpOnly: true);
+        using var http = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
+        Assert.Equal(HttpStatusCode.UpgradeRequired, (await http.PostAsJsonAsync("/api/pair/request", new { })).StatusCode);
+        Assert.Equal(HttpStatusCode.UpgradeRequired, (await http.GetAsync("/api/pair/status?requestId=test")).StatusCode);
+        Assert.Equal(HttpStatusCode.UpgradeRequired, (await http.GetAsync("/api/pair/events?requestId=test")).StatusCode);
+        var item = Assert.Single(share.Items);
+        Assert.Equal("sample", await http.GetStringAsync($"/share/{share.Id}/download?key={share.Key}&rootId={Uri.EscapeDataString(item.RootId)}&path={Uri.EscapeDataString(item.Path)}"));
+        http.DefaultRequestHeaders.Authorization = new("Bearer", "synthetic-test");
+        Assert.Equal(HttpStatusCode.UpgradeRequired, (await http.GetAsync("/api/files")).StatusCode);
+        http.DefaultRequestHeaders.Authorization = new("Bearer", store.AdminToken);
+        (await http.GetAsync("/api/admin/config")).EnsureSuccessStatusCode();
+    }
+
+    private static async Task<WebApplication> StartLoopbackAsync(ServerStore store, bool httpOnly = false)
     {
         var builder = WebApplication.CreateBuilder();
         builder.Logging.ClearProviders();
         builder.Logging.AddConsole().SetMinimumLevel(LogLevel.Error);
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        var cert = httpOnly ? null : CertificateHelpers.LoadHttpsCertificate(store)!;
+        if (cert == null)
+        {
+            builder.WebHost.UseUrls("http://127.0.0.1:0");
+        }
+        else
+        {
+            store.ListenerCertificate = CertificateHelpers.FromCertificate(cert);
+            builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0, endpoint => endpoint.UseHttps(cert)));
+        }
         builder.Services.AddSingleton(store);
         builder.Services.AddSingleton<ServerEventHub>();
         builder.Services.AddDeploymentSecurity(store);
         var app = builder.Build();
+        if (cert != null)
+        {
+            app.Lifetime.ApplicationStopped.Register(cert.Dispose);
+        }
         app.UseRouting();
         app.UseDeploymentSecurity(store);
         app.MapLanFileServerEndpoints();

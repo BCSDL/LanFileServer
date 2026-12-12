@@ -24,13 +24,19 @@ public sealed class ServerStore
     public ServerStore(string contentRootPath)
     {
         ConfigPath = AppPaths.ConfigPath;
+        Audit = new AuditLogStore(ConfigPath);
+        Transfers = new TransferMonitor(Path.Combine(Path.GetDirectoryName(ConfigPath)!, "transfer-history.db"));
         _config = LoadOrCreateConfig();
     }
 
     /// <summary>The JSON configuration path currently used by the service.</summary>
     public string ConfigPath { get; }
 
-    /// <summary>Returns a deep copy of the current configuration for read-only use by handlers.</summary>
+    internal AuditLogStore Audit { get; }
+    internal TransferMonitor Transfers { get; }
+    internal GuestPickup GuestPickup { get; } = new();
+
+    /// <summary>返回配置深拷贝。访问记录单独从 Audit 查询，不再随配置复制。</summary>
     public ServerConfig Snapshot()
     {
         lock (_sync)
@@ -208,6 +214,15 @@ public sealed class ServerStore
                 Permission = Permissions.Normalize(client.Permission),
                 Client = client
             };
+        }
+    }
+
+    internal bool HasAdminToken(HttpRequest request)
+    {
+        string token = SecurityHelpers.ExtractBearerToken(request);
+        lock (_sync)
+        {
+            return token.Length != 0 && SecurityHelpers.FixedTimeEquals(SecurityHelpers.Sha256(token), _config.AdminTokenHash);
         }
     }
 
@@ -866,7 +881,8 @@ public sealed class ServerStore
                 {
                     RootId = "direct",
                     Path = DirectShareItemPath(fullPath, index, fullPaths.Count),
-                    PhysicalPath = fullPath
+                    PhysicalPath = fullPath,
+                    DirectoryAtCreation = Directory.Exists(fullPath)
                 }).ToList()
         };
 
@@ -945,7 +961,7 @@ public sealed class ServerStore
             }
 
             SharedRootSafety.EnsureSharedRootAllowed(root.PhysicalPath);
-            _ = FileAccessHelpers.SafePath(root.PhysicalPath, item.Path);
+            item.DirectoryAtCreation = Directory.Exists(FileAccessHelpers.SafePath(root.PhysicalPath, item.Path));
         }
     }
 
@@ -1027,9 +1043,8 @@ public sealed class ServerStore
     /// <summary>Adds a bounded audit log entry for user-visible or security-relevant operations.</summary>
     public void AddLog(HttpRequest request, AuthContext auth, string action, string target, string result)
     {
-        lock (_sync)
-        {
-            _config.AccessLogs.Add(new AccessLogEntry
+        Audit.Append([
+            new AccessLogEntry
             {
                 LogId = SecurityHelpers.NewId("log", 6),
                 Time = DateTime.UtcNow,
@@ -1039,19 +1054,8 @@ public sealed class ServerStore
                 Target = target,
                 Result = result,
                 RemoteIp = request.HttpContext.Connection.RemoteIpAddress?.ToString() ?? ""
-            });
-
-            if (_config.AccessLogs.Count > 2000)
-            {
-                _config.AccessLogs = _config.AccessLogs
-                    .OrderByDescending(x => x.Time)
-                    .Take(2000)
-                    .OrderBy(x => x.Time)
-                    .ToList();
             }
-
-            SaveLocked();
-        }
+        ]);
     }
 
     private ServerConfig LoadOrCreateConfig()
@@ -1065,6 +1069,12 @@ public sealed class ServerStore
                 bool containsLegacySecrets = !string.IsNullOrWhiteSpace(config.AdminToken) ||
                     !string.IsNullOrEmpty(config.NetworkSecurity?.PfxPassword);
                 EnsureConfig(config);
+                if (config.AccessLogs.Count > 0)
+                {
+                    // 数据库先提交，再替换 JSON；任一步失败都能从原配置重试。
+                    Audit.Append(config.AccessLogs);
+                    config.AccessLogs.Clear();
+                }
                 // 桌面管理器和右键菜单也会打开配置。纯读取不能覆盖服务刚更新的状态或备份。
                 if (containsLegacySecrets || !string.Equals(json, JsonSerializer.Serialize(config, _jsonOptions), StringComparison.Ordinal))
                 {

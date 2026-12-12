@@ -27,7 +27,7 @@ function Find-SourceDir {
         (Join-Path $repoRoot "dist\LanFileServer"),
         (Join-Path $repoRoot "publish-check2"),
         (Join-Path $repoRoot "publish-check"),
-        (Join-Path $repoRoot "bin\Release\net10.0-windows\win-x64\publish"),
+        (Join-Path $repoRoot "bin\Release\net10.0-windows10.0.19041.0\win-x64\publish"),
         $repoRoot
     )
 

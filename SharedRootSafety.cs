@@ -135,8 +135,17 @@ public static class SharedRootSafety
         path.Equals(parent, StringComparison.OrdinalIgnoreCase) ||
         path.StartsWith(parent + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
 
-    internal static bool IsBlockedDirectPath(string path) =>
-        !AppPaths.DesktopIntegration && IsProtectedSharedRoot(path);
+    internal static bool IsBlockedDirectPath(string path)
+    {
+        if (IsProtectedSharedRoot(path))
+        {
+            return true;
+        }
+
+        string full = NormalizeForComparison(path);
+        string config = NormalizeForComparison(AppPaths.ConfigDirectory);
+        return Within(full, config) || Within(config, full);
+    }
 
     private static IEnumerable<string> ProtectedDirectories()
     {

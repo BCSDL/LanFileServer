@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.StaticFiles;
+using Microsoft.Net.Http.Headers;
 
 namespace LanFileServer;
 
@@ -10,19 +11,36 @@ public static class FileAccessHelpers
     private static readonly FileExtensionContentTypeProvider ContentTypes = new();
 
     /// <summary>Creates a file result with content-type detection and range support.</summary>
-    public static IResult FileResult(string fullPath, bool download)
+    public static IResult FileResult(string fullPath, bool download, bool includeValidators = false)
     {
         if (!ContentTypes.TryGetContentType(fullPath, out string? contentType))
         {
             contentType = "application/octet-stream";
         }
 
-        return Results.File(
-            fileStream: File.OpenRead(fullPath),
-            contentType: contentType,
-            fileDownloadName: download ? Path.GetFileName(fullPath) : null,
-            enableRangeProcessing: true);
+        var stream = File.OpenRead(fullPath);
+        try
+        {
+            // 从打开的文件句柄取元数据，避免替换文件时把新版本标识附在旧流上。
+            DateTime? modified = includeValidators ? File.GetLastWriteTimeUtc(stream.SafeFileHandle) : null;
+            return Results.File(
+                fileStream: stream,
+                contentType: contentType,
+                fileDownloadName: download ? Path.GetFileName(fullPath) : null,
+                lastModified: modified,
+                entityTag: modified.HasValue
+                    ? new EntityTagHeaderValue($"\"{FileVersion(stream.Length, modified.Value)}\"")
+                    : null,
+                enableRangeProcessing: true);
+        }
+        catch
+        {
+            stream.Dispose();
+            throw;
+        }
     }
+
+    private static string FileVersion(long size, DateTime modifiedUtc) => $"{size}-{modifiedUtc.Ticks}";
 
     /// <summary>
     /// Resolves a user-provided relative path under a root folder and rejects directory traversal.
@@ -36,6 +54,10 @@ public static class FileAccessHelpers
         string rootFullPath = Path.GetFullPath(root)
             .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         string fullPath = Path.GetFullPath(Path.Combine(rootFullPath, normalizedRelative));
+        if (IsUploadStage(fullPath))
+        {
+            throw new UnauthorizedAccessException("上传暂存文件不可访问");
+        }
 
         if (!fullPath.Equals(rootFullPath, SharedRootSafety.Comparison) &&
             !fullPath.StartsWith(rootFullPath + Path.DirectorySeparatorChar, SharedRootSafety.Comparison))
@@ -172,7 +194,7 @@ public static class FileAccessHelpers
             Type = isDir ? "folder" : "file",
             Size = size,
             ModifiedTime = new DateTimeOffset(modifiedUtc).ToUnixTimeMilliseconds(),
-            Etag = isDir ? $"dir-{modifiedUtc.Ticks}" : $"{size}-{modifiedUtc.Ticks}",
+            Etag = isDir ? $"dir-{modifiedUtc.Ticks}" : FileVersion(size, modifiedUtc),
             Permission = string.IsNullOrWhiteSpace(effectivePermission)
                 ? root.Permission
                 : Permissions.Normalize(effectivePermission)

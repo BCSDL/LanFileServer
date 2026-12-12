@@ -1,6 +1,12 @@
 using LanFileServer;
 using Microsoft.Extensions.Hosting.WindowsServices;
 
+if (args is ["--check-storage"])
+{
+    AuditLogStore.CheckDeployment();
+    return;
+}
+
 if (DesktopLauncher.TryHandle(args))
 {
     return;

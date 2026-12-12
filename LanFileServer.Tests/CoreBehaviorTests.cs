@@ -129,7 +129,8 @@ public sealed partial class CoreBehaviorTests
         Assert.Contains("id=\"select-all\"", html, StringComparison.Ordinal);
         Assert.Contains("class=\"item-check\"", html, StringComparison.Ordinal);
         Assert.Contains("全部打包 ZIP", html, StringComparison.Ordinal);
-        Assert.Contains("first%20file.txt", html, StringComparison.Ordinal);
+        Assert.Contains("&amp;item=0", html, StringComparison.Ordinal);
+        Assert.DoesNotContain("&amp;path=", html, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -701,7 +702,7 @@ public sealed partial class CoreBehaviorTests
     }
 
     [Fact]
-    public void ServerStore_CreateDirectTempShareAllowsDriveRoot()
+    public void ServerStore_CreateDirectTempShareRejectsDriveRoot()
     {
         if (!AppPaths.DesktopIntegration)
         {
@@ -717,11 +718,7 @@ public sealed partial class CoreBehaviorTests
             string driveRoot = Path.GetPathRoot(tempDirectory) ?? "C:\\";
             var store = new ServerStore(AppContext.BaseDirectory);
 
-            TempShare share = store.CreateTempShareForPaths(new[] { driveRoot }, null, 30);
-
-            FileSelection item = Assert.Single(share.Items);
-            Assert.Equal("direct", item.RootId);
-            Assert.Equal(Path.GetFullPath(driveRoot), item.PhysicalPath);
+            Assert.Throws<InvalidOperationException>(() => store.CreateTempShareForPaths([driveRoot], null, 30));
         }
         finally
         {

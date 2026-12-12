@@ -95,10 +95,19 @@ public static class DeploymentSecurity
         app.Use(async (context, next) =>
         {
             NetworkSecurityConfig security = store.NetworkSecuritySnapshot();
+            if (!store.GuestPickup.Allows(context.Connection.LocalIpAddress, context.Request.Path))
+            {
+                context.Response.StatusCode = StatusCodes.Status404NotFound;
+                return;
+            }
             ApplySecurityHeaders(
                 context.Response,
                 context.Request.IsHttps && security.DeploymentMode != DeploymentModes.Lan);
-
+            if (context.Request.Path.StartsWithSegments("/share"))
+            {
+                context.Response.Headers.CacheControl = "private, no-store";
+                context.Response.Headers["X-Robots-Tag"] = "noindex, nofollow";
+            }
             if (!IsAllowedHost(context, security))
             {
                 context.Response.StatusCode = StatusCodes.Status400BadRequest;
@@ -107,6 +116,15 @@ public static class DeploymentSecurity
             }
 
             bool publicHost = IsConfiguredPublicHost(context.Request.Host.Host, security);
+            // 不对携带凭据的请求做协议重定向。本机桌面管理页仍可使用回环 HTTP。
+            if (!context.Request.IsHttps && (context.Request.Path.StartsWithSegments("/api/pair") ||
+                (context.Request.Path.StartsWithSegments("/api") && context.Request.Headers.ContainsKey("Authorization") &&
+                 !(IsLoopback(context.Connection.RemoteIpAddress) && !publicHost && store.HasAdminToken(context.Request)))))
+            {
+                context.Response.StatusCode = StatusCodes.Status426UpgradeRequired;
+                await context.Response.WriteAsync("配对和已授权客户端必须使用 HTTPS");
+                return;
+            }
             if (IsAdminPath(context.Request.Path) &&
                 ((security.DeploymentMode == DeploymentModes.ReverseProxy && publicHost) ||
                  !IsAdminRequestAllowed(context, security)))

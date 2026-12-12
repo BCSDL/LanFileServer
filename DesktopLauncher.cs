@@ -243,7 +243,7 @@ public static class DesktopLauncher
             RunSta(() =>
             {
                 ApplicationConfiguration.Initialize();
-                Application.Run(new ShareResultForm(ShareResultDisplay(targetPaths), result.Url, result.QrDataUrl));
+                Application.Run(new ShareResultForm(ShareName(targetPaths), targetPaths.Count, result, store, client));
             });
         }
         catch (Exception ex)
@@ -540,6 +540,8 @@ public static class DesktopLauncher
 
     private sealed class TempShareCreatedResponse
     {
+        public string Id { get; set; } = "";
+        public DateTimeOffset ExpiresAt { get; set; }
         public string Url { get; set; } = "";
         public string QrDataUrl { get; set; } = "";
     }
@@ -735,73 +737,347 @@ public static class DesktopLauncher
 
     private sealed class ShareResultForm : Form
     {
-        public ShareResultForm(string targetPath, string url, string qrDataUrl)
+        private readonly PictureBox _qr = new() { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.White };
+        private readonly Label _status = new() { Dock = DockStyle.Fill, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft };
+        private readonly Label _hint = new() { Dock = DockStyle.Fill, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleCenter };
+        private readonly TextBox _value = new() { Dock = DockStyle.Fill, ReadOnly = true };
+        private readonly Button _hotspot = new() { Text = "开启临时热点", AutoSize = true };
+        private readonly Button _step = new() { Text = "查看入网码", AutoSize = true, Visible = false };
+        private readonly Button _copy = new() { Text = "复制网址", AutoSize = true };
+        private readonly Button _open = new() { Text = "打开网址", AutoSize = true };
+        private readonly System.Windows.Forms.Timer _clock = new() { Interval = 1000 };
+        private readonly TempShareCreatedResponse _share;
+        private readonly ServerStore _store;
+        private readonly HttpClient _http;
+        private GuestRadio? _radio;
+        private bool _busy, _wifiPage, _lease, _ending, _finished;
+        private string _payload = "";
+        private DateTime _started;
+        private DateTime? _completed;
+        private string? _guestUrl;
+
+        public ShareResultForm(string name, int count, TempShareCreatedResponse share, ServerStore store, HttpClient client)
         {
-            Text = "临时分享二维码";
+            _share = share;
+            _store = store;
+            _http = client;
+            Text = "文件取件 · LanFileServer";
             AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new System.Drawing.Size(560, 420);
+            Font = new Font("Microsoft YaHei UI", 10);
+            BackColor = Color.FromArgb(248, 250, 252);
+            ForeColor = Color.FromArgb(26, 45, 52);
+            _hint.ForeColor = Color.FromArgb(12, 103, 97);
+            _status.ForeColor = Color.FromArgb(67, 86, 99);
+            foreach (var action in new[] { _hotspot, _step, _copy, _open })
+            {
+                action.FlatStyle = FlatStyle.Flat;
+                action.BackColor = Color.White;
+                action.FlatAppearance.BorderColor = Color.FromArgb(177, 196, 197);
+                action.Padding = new Padding(3, 1, 3, 1);
+            }
+            _copy.BackColor = Color.FromArgb(14, 107, 100);
+            _copy.ForeColor = Color.White;
+            ClientSize = new Size(510, 610);
+            MinimumSize = new Size(440, 540);
             StartPosition = FormStartPosition.CenterScreen;
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = false;
-
-            var title = new Label
+            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(20), ColumnCount = 1, RowCount = 7 };
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            foreach (int h in new[] { 45, 40, 0, 36, 36, 50, 44 })
             {
-                Text = "临时分享已生成",
-                Left = 18,
-                Top = 18,
-                AutoSize = true,
-                Font = new System.Drawing.Font(Font.FontFamily, 12, System.Drawing.FontStyle.Bold)
-            };
+                layout.RowStyles.Add(new RowStyle(h == 0 ? SizeType.Percent : SizeType.Absolute, h == 0 ? 100 : h));
+            }
 
-            var file = new Label
+            layout.Controls.Add(new Label
             {
-                Text = targetPath,
-                Left = 18,
-                Top = 48,
-                Width = 520,
-                Height = 56
-            };
-
-            var picture = new PictureBox
+                Text = name,
+                Font = new Font(Font.FontFamily, 14, FontStyle.Bold),
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft,
+                AutoEllipsis = true
+            }, 0, 0);
+            layout.Controls.Add(new Label { Text = $"{count} 个项目   ·   只读取件   ·   {share.ExpiresAt.LocalDateTime:HH:mm} 到期", Dock = DockStyle.Fill }, 0, 1);
+            layout.Controls.Add(_qr, 0, 2);
+            layout.Controls.Add(_hint, 0, 3);
+            layout.Controls.Add(_value, 0, 4);
+            var actions = new FlowLayoutPanel { Dock = DockStyle.Fill };
+            actions.Controls.AddRange([_hotspot, _step, _copy, _open]);
+            _open.Click += (_, _) => Process.Start(new ProcessStartInfo { FileName = _guestUrl ?? _share.Url, UseShellExecute = true });
+            layout.Controls.Add(actions, 0, 5);
+            layout.Controls.Add(_status, 0, 6);
+            Controls.Add(layout);
+            _hotspot.Enabled = store.IsHttpEnabled && store.NetworkSecuritySnapshot().DeploymentMode == DeploymentModes.Lan;
+            _status.Text = _hotspot.Enabled ? "客户不在同一网络时，可选择临时热点。" : "当前部署未启用局域网 HTTP 取件。";
+            _hotspot.Click += async (_, _) => await ToggleHotspot();
+            _step.Click += (_, _) => { _wifiPage = !_wifiPage; Render(); };
+            _copy.Click += (_, _) =>
             {
-                Left = 190,
-                Top = 110,
-                Width = 180,
-                Height = 180,
-                SizeMode = PictureBoxSizeMode.Zoom,
-                Image = DecodeQrImage(qrDataUrl)
+                try { Clipboard.SetText(_value.Text); _status.Text = "已复制。"; }
+                catch (System.Runtime.InteropServices.ExternalException) { _status.Text = "剪贴板忙，请手动复制。"; }
             };
-
-            var link = new TextBox
+            _clock.Tick += async (_, _) => await TickAsync();
+            _clock.Start();
+            FormClosing += async (_, e) =>
             {
-                Text = url,
-                Left = 18,
-                Top = 304,
-                Width = 520,
-                ReadOnly = true
+                if (_busy || _ending) { e.Cancel = true; return; }
+                if (_radio == null)
+                {
+                    return;
+                }
+
+                e.Cancel = true;
+                _ending = true;
+                await EndGuest("热点已关闭。");
+                _ending = false;
+                BeginInvoke(Close);
             };
-
-            var copy = new Button { Text = "复制链接", Left = 18, Top = 352, Width = 160, Height = 34 };
-            copy.Click += (_, _) =>
-            {
-                Clipboard.SetText(url);
-                MessageBox.Show("链接已复制。", "LanFileServer", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            };
-
-            var open = new Button { Text = "打开链接", Left = 202, Top = 352, Width = 160, Height = 34 };
-            open.Click += (_, _) => Process.Start(new ProcessStartInfo { FileName = url, UseShellExecute = true });
-
-            var close = new Button { Text = "关闭", Left = 386, Top = 352, Width = 134, Height = 34 };
-            close.Click += (_, _) => Close();
-
-            Controls.AddRange(new Control[] { title, file, picture, link, copy, open, close });
+            FormClosed += (_, _) => { _clock.Dispose(); StopRadio(); _qr.Image?.Dispose(); };
+            Render();
         }
 
-        private static System.Drawing.Image DecodeQrImage(string dataUrl)
+        private async Task<HttpResponseMessage> Control(HttpMethod method, string suffix)
         {
-            string base64 = dataUrl.Contains(',') ? dataUrl[(dataUrl.IndexOf(',') + 1)..] : dataUrl;
-            byte[] bytes = Convert.FromBase64String(base64);
-            return System.Drawing.Image.FromStream(new MemoryStream(bytes));
+            using var req = new HttpRequestMessage(method, $"{LocalAdminBaseUrl(_store)}/api/admin/temp-shares/{Uri.EscapeDataString(_share.Id)}{suffix}");
+            req.Headers.Authorization = new("Bearer", _store.AdminToken);
+            return await _http.SendAsync(req);
+        }
+
+        private async Task ToggleHotspot()
+        {
+            if (_busy)
+            {
+                return;
+            }
+
+            if (_radio == null && MessageBox.Show(this,
+                "仅在无线网卡空闲、且允许客户连接本机时开启。网卡被其他程序接管时，请取消。本程序不会停止其他热点或共享公司网络。",
+                "开启本次取件热点？", MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK)
+            {
+                return;
+            }
+
+            _busy = true;
+            _hotspot.Enabled = false;
+            try
+            {
+                if (_radio != null)
+                {
+                    await EndGuest("本次热点已关闭。");
+                    return;
+                }
+                using var lease = await Control(HttpMethod.Post, "/pickup");
+                lease.EnsureSuccessStatusCode();
+                _lease = true;
+                if (IsDisposed)
+                {
+                    return;
+                }
+
+                _radio = new GuestRadio();
+                _radio.Start();
+                _started = DateTime.UtcNow;
+                _wifiPage = true;
+                _hotspot.Text = "结束热点取件";
+                _status.Text = "正在等待 Windows 确认热点已启动…";
+                Render();
+            }
+            catch (Exception)
+            {
+                StopRadio();
+                if (_lease)
+                {
+                    await ReleaseLease();
+                }
+
+                if (!IsDisposed) { _status.Text = "无法启动：请检查网卡占用、驱动及服务端版本。原链接仍可使用。"; Render(); }
+            }
+            finally
+            {
+                _busy = false; if (!IsDisposed)
+                {
+                    _hotspot.Enabled = !_finished && DateTimeOffset.UtcNow < _share.ExpiresAt;
+                }
+            }
+        }
+
+        private async Task ReleaseLease()
+        {
+            _lease = false;
+            try { using var result = await Control(HttpMethod.Delete, "/pickup"); }
+            catch (Exception) { /* 服务端租约最迟随分享过期。 */ }
+        }
+
+        private void StopRadio()
+        {
+            try { _radio?.Dispose(); } catch (Exception) { /* 不调用全局热点停止或驱动重置。 */ }
+            _radio = null;
+            _guestUrl = null;
+            _step.Visible = false;
+            _wifiPage = false;
+            _hotspot.Text = "开启临时热点";
+        }
+
+        private async Task EndGuest(string message)
+        {
+            StopRadio();
+            _clock.Stop();
+            DisableShare(message);
+            try
+            {
+                using var result = await Control(HttpMethod.Delete, "");
+                if (!result.IsSuccessStatusCode)
+                {
+                    throw new HttpRequestException();
+                }
+            }
+            catch (Exception)
+            {
+                if (!IsDisposed)
+                {
+                    _status.Text = "热点已关闭；无法确认链接已撤销，请在管理页检查。";
+                }
+            }
+            if (_lease)
+            {
+                await ReleaseLease();
+            }
+        }
+
+        private void DisableShare(string text)
+        {
+            _finished = true;
+            _payload = "";
+            _qr.Image?.Dispose();
+            _qr.Image = null;
+            _value.Clear();
+            _hint.Text = "";
+            _hotspot.Enabled = _copy.Enabled = false;
+            _open.Enabled = false;
+            _status.Text = text;
+        }
+
+        private async Task TickAsync()
+        {
+            if (_busy)
+            {
+                return;
+            }
+
+            if (DateTimeOffset.UtcNow >= _share.ExpiresAt)
+            {
+                _clock.Stop();
+                StopRadio();
+                DisableShare("分享已到期。");
+                return;
+            }
+            if (_radio == null)
+            {
+                return;
+            }
+
+            _busy = true;
+            try
+            {
+                var state = _radio.Status;
+                if (state is Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisherStatus.Aborted or Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisherStatus.Stopped ||
+                    state != Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisherStatus.Started && DateTime.UtcNow - _started > TimeSpan.FromSeconds(10))
+                {
+                    StopRadio();
+                    await ReleaseLease();
+                    if (!IsDisposed) { Render(); _status.Text = "网卡不可用或已被占用，已返回原网络取件。"; }
+                    return;
+                }
+                if (state != Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisherStatus.Started)
+                {
+                    return;
+                }
+
+                if (_guestUrl == null && _radio.Address is { } address)
+                {
+                    using var bound = await Control(HttpMethod.Put, "/pickup?address=" + Uri.EscapeDataString(address.ToString()));
+                    bound.EnsureSuccessStatusCode();
+                    if (IsDisposed)
+                    {
+                        return;
+                    }
+
+                    _guestUrl = new UriBuilder(_share.Url) { Scheme = "http", Host = address.ToString(), Port = _store.Port }.Uri.AbsoluteUri;
+                    _wifiPage = false;
+                }
+                Render();
+                using var response = await Control(HttpMethod.Get, "/pickup");
+                if (IsDisposed)
+                {
+                    return;
+                }
+
+                if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+                {
+                    await EndGuest("分享已结束。");
+                    return;
+                }
+                response.EnsureSuccessStatusCode();
+                var p = await response.Content.ReadFromJsonAsync<PickupStatus>();
+                if (p == null || IsDisposed)
+                {
+                    return;
+                }
+
+                if (p.Active == 0 && (p.Delivered >= p.Total || p.Remaining == 0))
+                {
+                    _completed ??= DateTime.UtcNow;
+                    _status.Text = "传输结束，热点即将关闭。";
+                    if (DateTime.UtcNow - _completed.Value >= TimeSpan.FromSeconds(5))
+                    {
+                        await EndGuest("取件已结束，热点已关闭，旧链接已撤销。");
+                    }
+                }
+                else
+                {
+                    _completed = null;
+                    _status.Text = _guestUrl == null ? "等待手机连接；没有互联网时请选择保持连接。" : $"服务端已发送 {p.Delivered} / {p.Total} 项";
+                }
+            }
+            catch (Exception)
+            {
+                if (!IsDisposed)
+                {
+                    await EndGuest("服务状态不可确认，已结束热点。");
+                }
+            }
+            finally { _busy = false; }
+        }
+
+        private sealed record PickupStatus(int Delivered, int Total, int Active, int Remaining);
+
+        private void Render()
+        {
+            bool wifi = _radio != null && _wifiPage;
+            _open.Visible = !wifi;
+            if (wifi && _radio!.Status != Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisherStatus.Started)
+            {
+                _qr.Image?.Dispose(); _qr.Image = null; _payload = ""; _value.Clear(); _copy.Enabled = false;
+                _hint.Text = "正在准备临时热点";
+                return;
+            }
+            string data = wifi ? $"WIFI:T:WPA;S:{_radio!.Ssid};P:{_radio.Password};;" : _guestUrl ?? _share.Url;
+            _hint.Text = wifi ? "1 · 扫码加入临时 Wi-Fi" : _radio == null ? "同一网络 · 扫码取件" : "2 · 扫码打开取件页";
+            _value.Text = wifi ? $"{_radio!.Ssid}    密码：{_radio.Password}" : data;
+            _copy.Text = wifi ? "复制入网信息" : "复制网址";
+            _copy.Enabled = true;
+            _step.Visible = _guestUrl != null;
+            _step.Text = wifi ? "查看取件码" : "查看入网码";
+            if (_payload == data)
+            {
+                return;
+            }
+
+            _payload = data;
+            var raw = Convert.FromBase64String(QrCodeHelpers.ToDataUrl(data).Split(',')[1]);
+            using var bytes = new MemoryStream(raw);
+            using var image = Image.FromStream(bytes);
+            var old = _qr.Image;
+            _qr.Image = new Bitmap(image);
+            old?.Dispose();
         }
     }
 }

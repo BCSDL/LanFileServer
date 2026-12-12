@@ -8,9 +8,14 @@ public static class LanFileServerStartup
     /// <summary>装配两种宿主共用的请求管道，确保认证、路由与代理策略一致。</summary>
     public static WebApplication BuildLanFileServer(this WebApplicationBuilder builder, ServerStore store, bool localOnly = false)
     {
+        // 先确认日志库可读，避免升级后首次文件操作才发现数据库不可用。
+        _ = store.Audit.Search(pageSize: 5);
         builder.ConfigureLanFileServer(store, localOnly);
         var app = builder.Build();
-        app.UseForwardedHeaders();
+        if (store.NetworkSecuritySnapshot().DeploymentMode == DeploymentModes.ReverseProxy)
+        {
+            app.UseForwardedHeaders();
+        }
         app.UseRouting();
         app.UseDeploymentSecurity(store);
         app.UseCors(LanFileServerEndpoints.CorsPolicyName);
