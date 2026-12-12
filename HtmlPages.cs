@@ -363,8 +363,9 @@ public static class HtmlPages
     <section class="panel">
         <h2>设备设置</h2>
         <div class="row">
-            <input id="server-name" placeholder="设备名称">
-            <button id="save-device" class="primary">保存设备名</button>
+            <div class="field"><label for="server-name">设备名称</label><input id="server-name"></div>
+            <div class="field"><label for="default-pickup-title">默认取件名称</label><input id="default-pickup-title" maxlength="80" placeholder="文件取件"></div>
+            <button id="save-device" class="primary">保存设备设置</button>
             <span id="device-info" class="muted"></span>
         </div>
         <div class="status" id="status"></div>
@@ -484,6 +485,7 @@ public static class HtmlPages
             <button id="zip" disabled>下载所选</button>
             <button id="temp-share" disabled>生成临时分享二维码</button>
             <button id="delete" class="danger" disabled>删除所选</button>
+            <input id="temp-share-name" aria-label="本次取件名称" maxlength="80" placeholder="本次取件名称（可选）">
             <input id="temp-share-ttl" type="number" min="1" max="1440" placeholder="有效期分钟，默认10">
             <input id="temp-share-max-downloads" type="number" min="1" max="1000" placeholder="最大下载次数">
             <input id="file-input" type="file" multiple hidden>
@@ -839,6 +841,8 @@ async function loadConfig(options = {}) {
         $('pfx-path').placeholder = '/certificates/server.pfx';
     }
     $('server-name').value = state.config.serverName;
+    $('default-pickup-title').value = state.config.defaultPickupTitle;
+    $('temp-share-name').placeholder = '本次取件名称：' + state.config.defaultPickupTitle;
     $('device-info').textContent = `${state.config.serverId} | ${state.config.host}:${state.config.port} | 配置: ${state.config.configPath}`;
     renderNetworkSecurity();
     renderRoots(selectedRootId);
@@ -1434,9 +1438,9 @@ $('save-token').onclick = async () => {
 
 $('save-device').onclick = async () => {
     try {
-        await api('/api/admin/device', { method: 'POST', headers: headers(true), body: JSON.stringify({ serverName: $('server-name').value }) });
+        await api('/api/admin/device', { method: 'POST', headers: headers(true), body: JSON.stringify({ serverName: $('server-name').value, defaultPickupTitle: $('default-pickup-title').value }) });
         await loadConfig();
-        status('设备名称已保存。');
+        status('设备设置已保存。');
     } catch (e) { status(e.message, false); }
 };
 
@@ -1573,7 +1577,7 @@ $('temp-share').onclick = async () => {
     try {
         const items = selectedItems();
         const body = {
-            name: '临时结果分享',
+            name: $('temp-share-name').value.trim(),
             ttlMinutes: Number($('temp-share-ttl').value) || 10,
             items
         };
@@ -1582,6 +1586,7 @@ $('temp-share').onclick = async () => {
             body.maxDownloads = maxDownloads;
         }
         const result = await api('/api/admin/temp-shares', { method: 'POST', headers: headers(true), body: JSON.stringify(body) });
+        $('temp-share-name').value = '';
         $('share-result').innerHTML = `<p><a href="${escapeHtml(result.url)}" target="_blank">${escapeHtml(result.url)}</a></p><img class="qr" src="${escapeHtml(result.qrDataUrl)}" alt="临时分享二维码">`;
         state.sharePage = 1;
         await loadTempShares();

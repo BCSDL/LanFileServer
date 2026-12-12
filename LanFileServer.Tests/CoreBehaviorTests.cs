@@ -382,7 +382,7 @@ public sealed partial class CoreBehaviorTests
             TempShare share = store.CreateTempShareForPaths(new[] { firstFile, secondFile }, null, 30);
 
             Assert.Equal(2, share.Items.Count);
-            Assert.Equal("临时分享 2 个项目", share.Name);
+            Assert.Equal("文件取件", share.Name);
             Assert.Equal(3, share.MaxDownloads);
             Assert.All(share.Items, item => Assert.Equal("direct", item.RootId));
             Assert.All(share.Items, item => Assert.False(string.IsNullOrWhiteSpace(item.PhysicalPath)));
@@ -758,7 +758,7 @@ public sealed partial class CoreBehaviorTests
             TempShare share = store.CreateTempShareForPaths(paths, null, 30);
 
             Assert.Equal(101, share.Items.Count);
-            Assert.Equal("临时分享 101 个项目", share.Name);
+            Assert.Equal("文件取件", share.Name);
         }
         finally
         {

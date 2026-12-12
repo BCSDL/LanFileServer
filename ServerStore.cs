@@ -250,6 +250,10 @@ public sealed class ServerStore
     {
         lock (_sync)
         {
+            if (request.DefaultPickupTitle != null)
+            {
+                _config.DefaultPickupTitle = ResolveTitle(request.DefaultPickupTitle, TempShare.DefaultTitle);
+            }
             string? name = request.ServerName?.Trim();
             if (!string.IsNullOrWhiteSpace(name))
             {
@@ -818,7 +822,6 @@ public sealed class ServerStore
         var share = new TempShare
         {
             Id = SecurityHelpers.NewId("share", 6),
-            Name = string.IsNullOrWhiteSpace(request.Name) ? "临时分享" : request.Name.Trim(),
             Key = SecurityHelpers.NewToken(18),
             Items = items,
             CreatorId = creator?.ActorId ?? "admin",
@@ -830,6 +833,7 @@ public sealed class ServerStore
 
         lock (_sync)
         {
+            share.Name = ResolveTitle(request.Name, _config.DefaultPickupTitle);
             _config.TempShares.Add(share);
             SaveLocked();
         }
@@ -862,14 +866,10 @@ public sealed class ServerStore
         }
 
         int ttl = Math.Clamp(ttlMinutes ?? DefaultTempShareTtlMinutes, 1, 24 * 60);
-        string displayName = string.IsNullOrWhiteSpace(name)
-            ? DefaultTempShareName(fullPaths)
-            : name.Trim();
 
         var share = new TempShare
         {
             Id = SecurityHelpers.NewId("share", 6),
-            Name = string.IsNullOrWhiteSpace(displayName) ? "临时分享" : displayName,
             Key = SecurityHelpers.NewToken(18),
             CreatorId = creator?.ActorId ?? "admin",
             CreatorName = creator?.ActorName ?? AppPaths.AdministratorName,
@@ -888,6 +888,7 @@ public sealed class ServerStore
 
         lock (_sync)
         {
+            share.Name = ResolveTitle(name, _config.DefaultPickupTitle);
             _config.TempShares.Add(share);
             SaveLocked();
         }
@@ -895,15 +896,34 @@ public sealed class ServerStore
         return share;
     }
 
-    private static string DefaultTempShareName(IReadOnlyCollection<string> fullPaths)
+    private static string ResolveTitle(string? value, string fallback)
     {
-        if (fullPaths.Count == 1)
+        var title = value?.Trim();
+        if (string.IsNullOrEmpty(title))
         {
-            string fullPath = fullPaths.First();
-            return Path.GetFileName(fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            return fallback;
         }
+        if (title.Length > TempShare.TitleMaxLength || title.Any(char.IsControl))
+        {
+            throw new ArgumentException($"取件名称须为不超过 {TempShare.TitleMaxLength} 个字符的单行文字。");
+        }
+        return title;
+    }
 
-        return $"临时分享 {fullPaths.Count} 个项目";
+    /// <summary>仅修改分享的展示名称；不换密钥、不重置次数，也不改动文件。</summary>
+    internal string? RenameTempShare(string id, string? title)
+    {
+        lock (_sync)
+        {
+            var share = _config.TempShares.FirstOrDefault(x => x.Id == id);
+            if (share == null)
+            {
+                return null;
+            }
+            share.Name = ResolveTitle(title, _config.DefaultPickupTitle);
+            SaveLocked();
+            return share.Name;
+        }
     }
 
     private static string DirectShareItemPath(string fullPath, int index, int totalCount)

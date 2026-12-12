@@ -217,7 +217,6 @@ public static class DesktopLauncher
             {
                 Path = targetPaths[0],
                 Paths = targetPaths.ToList(),
-                Name = ShareName(targetPaths),
                 TtlMinutes = 10,
                 MaxDownloads = Math.Max(3, targetPaths.Count)
             };
@@ -243,7 +242,7 @@ public static class DesktopLauncher
             RunSta(() =>
             {
                 ApplicationConfiguration.Initialize();
-                Application.Run(new ShareResultForm(ShareName(targetPaths), targetPaths.Count, result, store, client));
+                Application.Run(new ShareResultForm(targetPaths.Count, result, store, client));
             });
         }
         catch (Exception ex)
@@ -374,16 +373,6 @@ public static class DesktopLauncher
     private static void WriteShareBatch(ShareBatchState state)
     {
         File.WriteAllText(ShareBatchPath, JsonSerializer.Serialize(state));
-    }
-
-    private static string ShareName(IReadOnlyList<string> targetPaths)
-    {
-        if (targetPaths.Count == 1)
-        {
-            return Path.GetFileName(targetPaths[0].TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-        }
-
-        return $"临时分享 {targetPaths.Count} 个项目";
     }
 
     private static string ShareResultDisplay(IReadOnlyList<string> targetPaths)
@@ -541,6 +530,7 @@ public static class DesktopLauncher
     private sealed class TempShareCreatedResponse
     {
         public string Id { get; set; } = "";
+        public string Name { get; set; } = "";
         public DateTimeOffset ExpiresAt { get; set; }
         public string Url { get; set; } = "";
         public string QrDataUrl { get; set; } = "";
@@ -756,7 +746,7 @@ public static class DesktopLauncher
         private DateTime? _completed;
         private string? _guestUrl;
 
-        public ShareResultForm(string name, int count, TempShareCreatedResponse share, ServerStore store, HttpClient client)
+        public ShareResultForm(int count, TempShareCreatedResponse share, ServerStore store, HttpClient client)
         {
             _share = share;
             _store = store;
@@ -787,14 +777,38 @@ public static class DesktopLauncher
                 layout.RowStyles.Add(new RowStyle(h == 0 ? SizeType.Percent : SizeType.Absolute, h == 0 ? 100 : h));
             }
 
-            layout.Controls.Add(new Label
+            var titleRow = new TableLayoutPanel { ColumnCount = 2, RowCount = 1, Dock = DockStyle.Fill };
+            titleRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            titleRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            var title = new TextBox
             {
-                Text = name,
+                Text = share.Name,
+                AccessibleName = "本次取件名称",
+                MaxLength = TempShare.TitleMaxLength,
                 Font = new Font(Font.FontFamily, 14, FontStyle.Bold),
-                Dock = DockStyle.Fill,
-                TextAlign = ContentAlignment.MiddleLeft,
-                AutoEllipsis = true
-            }, 0, 0);
+                Dock = DockStyle.Fill
+            };
+            var saveTitle = new Button { Text = "保存名称", AutoSize = true, Enabled = false };
+            title.TextChanged += (_, _) => saveTitle.Enabled = title.Text != share.Name;
+            saveTitle.Click += async (_, _) =>
+            {
+                title.ReadOnly = true;
+                saveTitle.Enabled = false;
+                try
+                {
+                    using var response = await Control(HttpMethod.Put, "/title", JsonContent.Create(title.Text));
+                    response.EnsureSuccessStatusCode();
+                    var saved = await response.Content.ReadFromJsonAsync<TempShareCreatedResponse>();
+                    share.Name = saved?.Name ?? throw new InvalidDataException("服务端未返回取件名称。");
+                    title.Text = share.Name;
+                    _status.Text = "名称已保存，原二维码仍有效。";
+                }
+                catch (Exception ex) { _status.Text = $"名称未保存：{ex.Message}"; }
+                finally { title.ReadOnly = false; saveTitle.Enabled = title.Text != share.Name; }
+            };
+            titleRow.Controls.Add(title, 0, 0);
+            titleRow.Controls.Add(saveTitle, 1, 0);
+            layout.Controls.Add(titleRow, 0, 0);
             layout.Controls.Add(new Label { Text = $"{count} 个项目   ·   只读取件   ·   {share.ExpiresAt.LocalDateTime:HH:mm} 到期", Dock = DockStyle.Fill }, 0, 1);
             layout.Controls.Add(_qr, 0, 2);
             layout.Controls.Add(_hint, 0, 3);
@@ -834,10 +848,11 @@ public static class DesktopLauncher
             Render();
         }
 
-        private async Task<HttpResponseMessage> Control(HttpMethod method, string suffix)
+        private async Task<HttpResponseMessage> Control(HttpMethod method, string suffix, HttpContent? content = null)
         {
             using var req = new HttpRequestMessage(method, $"{LocalAdminBaseUrl(_store)}/api/admin/temp-shares/{Uri.EscapeDataString(_share.Id)}{suffix}");
             req.Headers.Authorization = new("Bearer", _store.AdminToken);
+            req.Content = content;
             return await _http.SendAsync(req);
         }
 

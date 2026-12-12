@@ -155,6 +155,7 @@ public static class LanFileServerEndpoints
                 config.Version,
                 config.ServerId,
                 config.ServerName,
+                config.DefaultPickupTitle,
                 config.Port,
                 host,
                 configPath = store.ConfigPath,
@@ -204,7 +205,9 @@ public static class LanFileServerEndpoints
                 return Results.Unauthorized();
             }
 
-            var config = store.UpdateDevice(update);
+            ServerConfig config;
+            try { config = store.UpdateDevice(update); }
+            catch (ArgumentException ex) { return Results.BadRequest(ex.Message); }
             eventHub.Publish("device.updated", new Dictionary<string, object?>
             {
                 ["serverId"] = config.ServerId,
@@ -1472,6 +1475,20 @@ public static class LanFileServerEndpoints
             {
                 return Results.BadRequest(ex.Message);
             }
+        });
+
+        app.MapPut("/api/admin/temp-shares/{id}/title", (HttpRequest request, string id, [Microsoft.AspNetCore.Mvc.FromBody] string title) =>
+        {
+            if (!store.Authenticate(request).IsAdmin)
+            {
+                return Results.Unauthorized();
+            }
+            try
+            {
+                string? name = store.RenameTempShare(id, title);
+                return name == null ? Results.NotFound() : Results.Ok(new { name });
+            }
+            catch (ArgumentException ex) { return Results.BadRequest(ex.Message); }
         });
 
         app.MapDelete("/api/admin/temp-shares/{id}", (HttpRequest request, string id) =>

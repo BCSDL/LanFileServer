@@ -50,6 +50,9 @@ public sealed class ServerConfig
     /// <summary>Human-readable server/device name shown in discovery and pairing.</summary>
     public string ServerName { get; set; } = "";
 
+    /// <summary>新建临时分享时使用的默认取件标题，不改变已有分享或文件名。</summary>
+    public string DefaultPickupTitle { get; set; } = TempShare.DefaultTitle;
+
     /// <summary>旧版明文管理员 token，仅用于自动迁移，写盘前会被清空。</summary>
     public string AdminToken { get; set; } = "";
 
@@ -391,6 +394,9 @@ public static class PairStatuses
 /// <summary>A temporary share link that can expose selected files or folders until expiry or revocation.</summary>
 public sealed class TempShare
 {
+    internal const string DefaultTitle = "文件取件";
+    internal const int TitleMaxLength = 80;
+
     /// <summary>Stable temporary-share identifier used in URLs.</summary>
     public string Id { get; set; } = "";
 
@@ -522,6 +528,9 @@ public sealed class FileItem
 /// <summary>Request body for updating the advertised server/device name.</summary>
 public sealed class DeviceUpdateRequest
 {
+    /// <summary>省略表示保留现有标题，空白表示恢复内置默认值。</summary>
+    public string? DefaultPickupTitle { get; set; }
+
     /// <summary>New advertised server/device name.</summary>
     public string? ServerName { get; set; }
 }

@@ -12,6 +12,43 @@ namespace LanFileServer.Tests;
 public sealed partial class CoreBehaviorTests
 {
     [Fact]
+    public async Task PickupTitles_DefaultOverrideAndRenameDoNotChangeFileAccess()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        string file = temp.Create("original.txt", "sample");
+        var root = store.AddRoot(new AddRootRequest { Path = temp.Data, Name = "samples" });
+        var original = store.CreateTempShareForPath(file, null, 10);
+        Assert.Equal("文件取件", original.Name);
+        store.UpdateDevice(new() { DefaultPickupTitle = "  项目交付  " });
+        store.UpdateDevice(new() { ServerName = "studio" });
+        Assert.Equal("项目交付", new ServerStore(AppContext.BaseDirectory).Snapshot().DefaultPickupTitle);
+        var request = new TempShareCreateRequest { Items = [new() { RootId = root.Id, Path = "/original.txt" }] };
+        Assert.Equal("项目交付", store.CreateTempShare(request).Name);
+        request.Name = "客户副本";
+        Assert.Equal("客户副本", store.CreateTempShare(request).Name);
+        Assert.Equal("项目交付", store.CreateTempShareForPath(file, "  ", 10).Name);
+        Assert.Equal("文件取件", original.Name);
+
+        await using var app = await StartLoopbackAsync(store);
+        using var http = LoopbackClient(app);
+        string endpoint = $"/api/admin/temp-shares/{original.Id}/title";
+        string url = $"/share/{original.Id}?key={original.Key}";
+        Assert.Equal(HttpStatusCode.Unauthorized, (await http.PutAsJsonAsync(endpoint, "visitor")).StatusCode);
+        http.DefaultRequestHeaders.Authorization = new("Bearer", store.AdminToken);
+        Assert.True((await http.PutAsJsonAsync(endpoint, "Batch <42>")).IsSuccessStatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await http.PutAsJsonAsync(endpoint, new string('a', 81))).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await http.PutAsJsonAsync(endpoint, "A\nB")).StatusCode);
+        http.DefaultRequestHeaders.Authorization = null;
+        string page = await http.GetStringAsync(url);
+        Assert.Contains("<h1>Batch &lt;42&gt;</h1>", page);
+        Assert.Contains("original.txt", page);
+        Assert.Equal(0, original.DownloadCount);
+        store.UpdateDevice(new() { DefaultPickupTitle = " " });
+        Assert.Equal("文件取件", store.RenameTempShare(original.Id, ""));
+    }
+
+    [Fact]
     public void Audit_MigratesOnceAndDoesNotRewriteConfiguration()
     {
         using var temp = new TransferDirectory();
