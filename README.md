@@ -1,5 +1,7 @@
 # LanFileServer
 
+配套移动端：[LanFileServer Mobile 源码](https://github.com/BCSDL/LanFileServer-Mobile-App) · [Android 客户端下载](https://github.com/BCSDL/LanFileServer-Mobile-App/releases)。
+
 服务端项目采用 [MIT 许可证](LICENSE)。第三方依赖保留各自的许可证。
 
 Windows 取件：右键选中的项目生成分享。同一网络直接扫取件码；无线网卡空闲时，可在小窗中选择「开启临时热点」。客户用系统相机先加入临时 Wi-Fi，再扫取件码。无需 App，不运行扫码脚本。热点是可选的，详情见 [现场使用和验证](docs/MAINTENANCE.md#临时热点取件)。
