@@ -150,7 +150,19 @@ public sealed partial class CoreBehaviorTests
         Assert.Equal(tag, partial.Headers.ETag!.Tag);
         Assert.Equal("efghij", await partial.Content.ReadAsStringAsync());
         Assert.NotNull(partial.Content.Headers.LastModified);
-        File.WriteAllText(path, "0123456789");
+        // Windows 上客户端收到最后一个字节可能早于服务器释放只读句柄。
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                File.WriteAllText(path, "0123456789");
+                break;
+            }
+            catch (IOException ex) when (OperatingSystem.IsWindows() && (ex.HResult & 0xffff) == 32 && attempt < 50)
+            {
+                await Task.Delay(20);
+            }
+        }
         using var replaced = await http.GetAsync(url);
         Assert.Equal(HttpStatusCode.OK, replaced.StatusCode);
         Assert.NotEqual(tag, replaced.Headers.ETag!.Tag);
