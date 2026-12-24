@@ -198,6 +198,21 @@ public sealed partial class CoreBehaviorTests
         Assert.Equal(HttpStatusCode.RequestedRangeNotSatisfiable, invalid.StatusCode);
     }
 
+    [Theory]
+    [InlineData("100.65.235.60", true)]
+    [InlineData("192.168.137.1", true)]
+    [InlineData("10.0.0.1", true)]
+    [InlineData("172.31.5.1", true)]
+    [InlineData("100.128.0.1", false)]
+    [InlineData("127.0.0.1", false)]
+    [InlineData("169.254.1.1", false)]
+    [InlineData("::1", false)]
+    [InlineData("203.0.113.1", false)]
+    public void PairingOnlyOffersLocalAndSharedIpv4(string ip, bool allowed)
+    {
+        Assert.Equal(allowed, NetworkHelpers.IsPairingAddress(IPAddress.Parse(ip)));
+    }
+
     [Fact]
     public async Task PairingAndSharedDirectory_SurviveStoreRestart()
     {
@@ -216,6 +231,19 @@ public sealed partial class CoreBehaviorTests
             start.EnsureSuccessStatusCode();
             var ticket = await start.Content.ReadFromJsonAsync<System.Text.Json.JsonElement>();
             Assert.StartsWith("data:image/png;base64,", ticket.GetProperty("qrDataUrl").GetString());
+            var payload = ticket.GetProperty("payload");
+            var hosts = payload.GetProperty("pairingHosts").EnumerateArray().Select(x => x.GetString()!).ToArray();
+            Assert.InRange(hosts.Length, 0, 5);
+            Assert.DoesNotContain(payload.GetProperty("host").GetString(), hosts);
+            Assert.Equal(hosts.Length, hosts.Distinct().Count());
+            Assert.All(hosts, ip => Assert.True(NetworkHelpers.IsPairingAddress(IPAddress.Parse(ip))));
+            Assert.Equal(payload.GetProperty("preferredAppBaseUrl").GetString(), payload.GetProperty("https").GetProperty("baseUrl").GetString());
+            Assert.False(payload.GetProperty("https").TryGetProperty("endpoints", out _));
+            var settings = store.NetworkSecuritySnapshot();
+            settings.PublicHttpsBaseUrl = "https://files.example.org";
+            Assert.Empty(NetworkHelpers.PairingAddresses(store, settings, "127.0.0.1"));
+            var device = await http.GetFromJsonAsync<System.Text.Json.JsonElement>("/api/device");
+            Assert.False(device.TryGetProperty("pairingHosts", out _));
             fingerprint = ticket.GetProperty("payload").GetProperty("certificateFingerprint").GetString()!;
             Assert.Equal(64, fingerprint.Length);
             http.DefaultRequestHeaders.Authorization = null;
@@ -245,6 +273,44 @@ public sealed partial class CoreBehaviorTests
         var file = Assert.Single(files!);
         Assert.Equal("result 01.txt", file.Name);
         Assert.Equal(Permissions.ReadOnly, file.Permission);
+    }
+
+    [Theory]
+    [InlineData("mp4", "video/mp4")]
+    [InlineData("mov", "video/quicktime")]
+    public async Task VideoPreview_ReadOnlyClientCanProbeAndSeek(string extension, string mime)
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var root = store.AddRoot(new AddRootRequest { Path = temp.Data, Name = "media", Permission = Permissions.ReadOnly });
+        string name = $"样片 01 #+%.{extension}";
+        var data = new byte[2 * 1024 * 1024 + 15];
+        new Random(73).NextBytes(data);
+        File.WriteAllBytes(Path.Combine(temp.Data, name), data);
+        var pending = store.CreatePairRequest(new PairRequest
+        {
+            PairCode = store.CreatePairTicket(TimeSpan.FromMinutes(2)).PairCode,
+            ClientId = "video-test",
+            ClientName = "player"
+        });
+        var approved = store.ApprovePairRequest(pending.RequestId, Permissions.ReadOnly);
+        await using var app = await StartLoopbackAsync(store);
+        using var client = LoopbackClient(app);
+        string url = $"/api/stream?rootId={root.Id}&path={Uri.EscapeDataString("/" + name)}";
+        client.DefaultRequestHeaders.Range = new(0, 1);
+        using var denied = await client.GetAsync(url);
+        Assert.Equal(HttpStatusCode.Unauthorized, denied.StatusCode);
+        client.DefaultRequestHeaders.Authorization = new("Bearer", approved!.IssuedToken);
+        foreach (var (first, last) in new[] { (0, 1), (data.Length - 15, data.Length - 1), (4000, 8500) })
+        {
+            client.DefaultRequestHeaders.Range = new(first, last);
+            using var response = await client.GetAsync(url);
+            Assert.Equal(HttpStatusCode.PartialContent, response.StatusCode);
+            Assert.Equal(mime, response.Content.Headers.ContentType?.MediaType);
+            Assert.Equal($"bytes {first}-{last}/{data.Length}", response.Content.Headers.ContentRange?.ToString());
+            Assert.Equal(data[first..(last + 1)], await response.Content.ReadAsByteArrayAsync());
+            client.DefaultRequestHeaders.IfRange = new(response.Headers.ETag!);
+        }
     }
 
     [Fact]
@@ -499,6 +565,7 @@ public sealed partial class CoreBehaviorTests
             Assert.True(store.GuestPickup.Allows(local, page));
             Assert.False(store.GuestPickup.Allows(local, page + "-other/download"));
             Assert.False(store.GuestPickup.Allows(local, "/api/device"));
+            Assert.DoesNotContain(local.ToString(), NetworkHelpers.PairingAddresses(store, store.NetworkSecuritySnapshot(), "127.0.0.1"));
             Assert.False(store.GuestPickup.Allows(local.MapToIPv6(), "/admin"));
         }
         using var landing = await publicClient.GetAsync($"{page}?key={share.Key}");

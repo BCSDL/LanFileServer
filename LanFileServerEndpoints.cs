@@ -1146,10 +1146,23 @@ public static class LanFileServerEndpoints
                 return Results.Unauthorized();
             }
 
-            var ticket = store.CreatePairTicket(TimeSpan.FromMinutes(2));
             var config = store.DeviceSnapshot();
             string host = NetworkHelpers.GetLocalIPv4();
+            var alternates = NetworkHelpers.PairingAddresses(store, config.NetworkSecurity, host);
+            if (config.NetworkSecurity.DeploymentMode == DeploymentModes.Lan &&
+                !store.GuestPickup.Allows(System.Net.IPAddress.Parse(host), "/api/device"))
+            {
+                if (alternates.Length == 0)
+                {
+                    return Results.BadRequest("当前网络仅供临时取件，请在其他网络配对");
+                }
+                host = alternates[0];
+                alternates = alternates[1..];
+            }
             var network = NetworkPayload(store, config, host);
+            var ticket = store.CreatePairTicket(TimeSpan.FromMinutes(2));
+            // 配对码只携带连接必要字段，省去证书描述、服务映射等大体积重复数据。
+            var endpoint = network.https;
             var payload = new
             {
                 scheme = "lan-file-access",
@@ -1160,7 +1173,8 @@ public static class LanFileServerEndpoints
                 port = config.Port,
                 fingerprint = SecurityHelpers.Sha256(config.ServerId)[..16],
                 http = network.http,
-                https = network.https,
+                https = new { endpoint.enabled, endpoint.host, endpoint.port, endpoint.mode, endpoint.baseUrl },
+                pairingHosts = alternates,
                 preferredAppBaseUrl = network.preferredAppBaseUrl,
                 tempShareBaseUrl = network.tempShareBaseUrl,
                 certificateFingerprint = network.certificateFingerprint,

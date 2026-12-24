@@ -106,6 +106,45 @@ public static class NetworkHelpers
 {
     internal static bool LocalOnly { get; set; }
 
+    // 仅设备配对使用。不要把多地址列表放入公开的设备发现、广播或取件链接。
+    internal static string[] PairingAddresses(ServerStore store, NetworkSecurityConfig security, string primary)
+    {
+        if (LocalOnly || security.DeploymentMode != DeploymentModes.Lan ||
+            !security.EnableHttps || security.HttpsMode != HttpsModes.SelfSigned ||
+            !string.IsNullOrWhiteSpace(security.PublicHttpsBaseUrl))
+        {
+            return [];
+        }
+
+        var addresses = NetworkInterface.GetAllNetworkInterfaces()
+            .Where(n => n.OperationalStatus == OperationalStatus.Up &&
+                n.NetworkInterfaceType is NetworkInterfaceType.Ethernet or NetworkInterfaceType.Wireless80211 or
+                    NetworkInterfaceType.GigabitEthernet or NetworkInterfaceType.FastEthernetT)
+            .OrderByDescending(n => n.NetworkInterfaceType == NetworkInterfaceType.Wireless80211)
+            .SelectMany(n => n.GetIPProperties().UnicastAddresses)
+            .Select(a => a.Address)
+            .Where(ip => IsPairingAddress(ip) && store.GuestPickup.Allows(ip, "/api/device"))
+            .Select(ip => ip.ToString())
+            .Where(ip => ip != primary)
+            .Distinct()
+            .Take(5);
+        return addresses.ToArray();
+    }
+
+    internal static bool IsPairingAddress(IPAddress address)
+    {
+        if (address.AddressFamily != AddressFamily.InterNetwork)
+        {
+            return false;
+        }
+        // 除私有地址外，企业网也可能使用共享地址空间 100.64.0.0/10。
+        var bytes = address.GetAddressBytes();
+        return bytes[0] == 10 ||
+            (bytes[0] == 172 && bytes[1] is >= 16 and <= 31) ||
+            (bytes[0] == 192 && bytes[1] == 168) ||
+            (bytes[0] == 100 && bytes[1] is >= 64 and <= 127);
+    }
+
     /// <summary>Returns the best available local IPv4 address, falling back to loopback when unavailable.</summary>
     public static string GetLocalIPv4()
     {

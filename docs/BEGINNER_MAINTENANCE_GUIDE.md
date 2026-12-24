@@ -151,16 +151,25 @@ https://局域网IP:5443
 - `certificateFingerprint`
 - `https`
 - `http`
+- `pairingHosts`（可选）：最多 5 个其他本机 IPv4 地址，不含协议、路径或端口。
+
+电脑走企业网关上网、手机连电脑的 Windows 移动热点时，双方能访问的地址可能不同。
+这时直接扫描管理页的设备配对码，不需要选网卡。只有局域网自签名 HTTPS 且没有配置
+公网 HTTPS 地址时，配对码才提供候选地址。程序为临时取件隔离的访客接口不能用来配对。
+已安装的旧 App 仍只读首选地址；请同时更新服务端和 Android 或 iOS 客户端。
 
 移动端推荐流程：
 
 1. 扫二维码。
 2. 读取 `preferredAppBaseUrl`。
 3. 读取 `certificateFingerprint`。
-4. 用 HTTPS 发起 `/api/pair/request`。
+4. 有候选地址时，先在相同 HTTPS 端口并行请求 `GET /api/device`，不携带配对码和凭据。
+   按二维码校验 TLS 叶证书 SHA-256、设备 ID 和响应中的证书指纹，首个匹配者胜出。
+   仅对选定地址提交一次 `POST /api/pair/request`。所有地址验证失败时不要回退到 HTTP。
 5. 通过 `/api/pair/events?requestId=...` 或 `/api/pair/status` 等待批准。
 6. 批准后拿 token。
-7. 保存 token、服务器信息和证书指纹。
+7. 保存 token、实际连通的 HTTPS 地址和证书指纹。不要用审批响应中的默认出口覆盖已验证地址。
+   多地址选择只发生在配对时；切换到完全不通的网络后，可重新扫码配对。
 
 ### 后续访问
 
