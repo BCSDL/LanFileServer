@@ -56,6 +56,12 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           echo "TMPDIR=$(cd "$TMPDIR" && pwd -P)/" >> "$GITHUB_ENV"
+      - name: Require FFmpeg integration tests on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg
+          echo "LFS_REQUIRE_MEDIA=1" >> "$GITHUB_ENV"
       - name: Test portable host, pairing and transfers
         run: dotnet test LanFileServer.Tests/LanFileServer.Tests.csproj -c Release -p:PortableServer=true
       - name: Check portable formatting

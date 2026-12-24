@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
-    <Version>2.0.0-preview.10</Version>
+    <Version>2.0.0</Version>
     <UseWindowsForms>true</UseWindowsForms>
     <DefaultItemExcludes>$(DefaultItemExcludes);src/**;dist/**;docker/**</DefaultItemExcludes>
     <Nullable>enable</Nullable>

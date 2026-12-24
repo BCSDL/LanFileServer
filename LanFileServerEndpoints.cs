@@ -26,6 +26,7 @@ public static class LanFileServerEndpoints
         MapDeviceEndpoints(app, store);
         MapAdminEndpoints(app, store, eventHub);
         MapFileEndpoints(app, store, eventHub);
+        MediaSessions.Map(app, store);
         MapPairingEndpoints(app, store, eventHub);
         MapTempShareEndpoints(app, store, eventHub);
 
@@ -118,7 +119,8 @@ public static class LanFileServerEndpoints
             return Results.Ok(new
             {
                 scheme = "lan-file-access",
-                capabilities = new { thumbnails = PreviewHelpers.SupportsThumbnails, validatedRanges = true, downloadMetadata = true, resumableUploads = true, directoryUploads = true, transferHistory = true },
+                serverVersion = "2.0.0",
+                capabilities = new { thumbnails = PreviewHelpers.SupportsThumbnails, validatedRanges = true, downloadMetadata = true, resumableUploads = true, directoryUploads = true, transferHistory = true, mediaHls = MediaTools.Available },
                 version = config.Version,
                 deviceId = config.ServerId,
                 deviceName = config.ServerName,

@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 # Local LAN upgrade only. Registration, network policy and service account stay unchanged.
-param([string]$SourceDir, [switch]$Elevated)
+param([string]$SourceDir, [switch]$Elevated, [string]$MediaDir, [string]$EncoderHash, [string]$ProbeHash)
 
 $ErrorActionPreference = "Stop"
 if ($PSVersionTable.PSEdition -ne 'Desktop') { throw "Run this updater using Windows PowerShell 5.1." }
@@ -13,12 +13,21 @@ if (!$SourceDir) {
     }
 }
 $SourceDir = (Resolve-Path -LiteralPath $SourceDir).Path
+if ($MediaDir) {
+    $MediaDir = (Resolve-Path -LiteralPath $MediaDir).Path
+    if ($EncoderHash -notmatch '^[0-9a-f]{64}$' -or $ProbeHash -notmatch '^[0-9a-f]{64}$') {
+        throw "Provide SHA256 of both trusted media tools."
+    }
+}
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     if ($Elevated) { throw "Administrator rights required." }
     $arguments = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ('"' + $PSCommandPath + '"'),
         "-SourceDir", ('"' + $SourceDir + '"'), "-Elevated")
-    $child = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $arguments -Verb RunAs -Wait -PassThru
+    if ($MediaDir) {
+        $arguments += @("-MediaDir", ('"' + $MediaDir + '"'), "-EncoderHash", $EncoderHash, "-ProbeHash", $ProbeHash)
+    }
+    $child = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $arguments -Verb RunAs -WindowStyle Hidden -Wait -PassThru
     exit $child.ExitCode
 }
 
@@ -109,7 +118,7 @@ foreach ($name in $files) {
         throw "Expected a complete self-contained Windows package: $name"
     }
 }
-if ((Get-FileHash -LiteralPath "$SourceDir\LanFileServer.exe").Hash -eq (Get-FileHash -LiteralPath $exe).Hash) {
+if (!$MediaDir -and (Get-FileHash -LiteralPath "$SourceDir\LanFileServer.exe").Hash -eq (Get-FileHash -LiteralPath $exe).Hash) {
     Write-Host "Already current. Service not interrupted."
     exit 0
 }
@@ -139,7 +148,43 @@ if ((Get-Item -LiteralPath "$backup\Next\LanFileServer.exe").VersionInfo.Product
 if ($LASTEXITCODE -ne 0) { throw "SQLite storage check failed. Service not interrupted." }
 
 $changed = $false
+$mediaAdded = $false
+$mediaBase = Join-Path $env:ProgramFiles "LanFileServer"
+$mediaTarget = Join-Path $mediaBase "Media"
 try {
+    if ($MediaDir) {
+        if ([Environment]::GetEnvironmentVariable("LANFILESERVER_MEDIA_DIR", "Machine")) {
+            throw "Existing custom media directory. Use manual update."
+        }
+        $hashes = @{"ffmpeg.exe"=$EncoderHash; "ffprobe.exe"=$ProbeHash}
+        if (!(Test-Path -LiteralPath $mediaBase)) { New-Item -ItemType Directory -Path $mediaBase | Out-Null }
+        if ((Get-Item -LiteralPath $mediaBase -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Linked media parent."
+        }
+        if (!(Test-Path -LiteralPath $mediaTarget)) {
+            $stage = Join-Path $mediaBase ("stage-" + [Guid]::NewGuid().ToString("N"))
+            New-Item -ItemType Directory -Path $stage | Out-Null
+            try {
+                foreach ($name in $hashes.Keys) {
+                    Copy-CheckedFile "$MediaDir\$name" "$stage\$name"
+                    if ((Get-FileHash -LiteralPath "$stage\$name").Hash -ne $hashes[$name]) { throw "Unexpected media tool." }
+                }
+                Rename-Item -LiteralPath $stage -NewName "Media"
+                $mediaAdded = $true
+            } finally {
+                if (Test-Path -LiteralPath $stage) {
+                    foreach ($name in $hashes.Keys) {
+                        Remove-Item -LiteralPath "$stage\$name" -Force -ErrorAction SilentlyContinue
+                    }
+                    [IO.Directory]::Delete($stage)
+                }
+            }
+        }
+        if ((Get-Item -LiteralPath $mediaTarget -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked media folder." }
+        foreach ($name in $hashes.Keys) {
+            if ((Get-FileHash -LiteralPath "$mediaTarget\$name").Hash -ne $hashes[$name]) { throw "Media tools differ; not replacing them." }
+        }
+    }
     Stop-Instance
     Backup-Tree "App"
     Backup-Tree "Config"
@@ -148,6 +193,7 @@ try {
     foreach ($name in $files) { Copy-CheckedFile "$backup\Next\$name" "$app\$name" }
     Start-Service LanFileServer
     $after = Wait-Device
+    if ($MediaDir -and !$after.capabilities.mediaHls) { throw "Media tools unavailable after restart." }
     $new = Get-Content -LiteralPath $json -Raw -Encoding UTF8 | ConvertFrom-Json
     if (!$after.capabilities.validatedRanges -or $after.certificateFingerprint -cne $before.https.certificateFingerprint -or
         $new.ServerId -ne $old.ServerId -or $new.AdminTokenHash -cne $old.AdminTokenHash -or
@@ -172,6 +218,14 @@ try {
     if ($changed) {
         Stop-Instance
         Restore-UpdateFiles -BaseDir $base -RecoveryDir $backup -AppFiles $files
+    }
+    if ($mediaAdded) {
+        foreach ($name in $hashes.Keys) {
+            if ((Get-FileHash -LiteralPath "$mediaTarget\$name").Hash -eq $hashes[$name]) {
+                Remove-Item -LiteralPath "$mediaTarget\$name" -Force
+            }
+        }
+        [IO.Directory]::Delete($mediaTarget)
     }
     if ((Get-Service LanFileServer).Status -eq 'Stopped') { Start-Service LanFileServer }
     Wait-Device | Out-Null
