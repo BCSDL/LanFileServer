@@ -5,6 +5,27 @@ namespace LanFileServer.Tests;
 
 public sealed partial class CoreBehaviorTests
 {
+    [Fact]
+    public void EnterpriseGateRequiresExplicitIssuerAudienceAndLinkedSubject()
+    {
+        Assert.Null(EnterpriseIdentity.Parse(null, null));
+        Assert.Throws<InvalidOperationException>(() => EnterpriseIdentity.Parse("http://example.invalid", "files"));
+        Assert.Throws<InvalidOperationException>(() => EnterpriseIdentity.Parse("https://example.invalid", null));
+        var gate = EnterpriseIdentity.Parse("https://example.invalid", "files")!;
+        var client = new AuthorizedClient { Account = "alice" };
+        var auth = new AuthContext { IsAuthenticated = true, Client = client };
+        var identity = new System.Security.Claims.ClaimsIdentity("gateway");
+        var principal = new System.Security.Claims.ClaimsPrincipal(identity);
+        identity.AddClaim(new System.Security.Claims.Claim("iss", gate.Issuer));
+        identity.AddClaim(new System.Security.Claims.Claim("sub", "alice"));
+        Assert.True(gate.Matches(auth, principal));
+        client.Account = "Alice";
+        Assert.False(gate.Matches(auth, principal));
+        client.Account = "";
+        Assert.False(gate.Matches(auth, principal));
+        Assert.False(gate.Matches(auth, null));
+    }
+
     [Theory]
     [InlineData(null, Permissions.ReadOnly)]
     [InlineData("", Permissions.ReadOnly)]

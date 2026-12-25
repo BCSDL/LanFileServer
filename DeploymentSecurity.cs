@@ -23,6 +23,8 @@ public static class DeploymentSecurity
     public static IServiceCollection AddDeploymentSecurity(this IServiceCollection services, ServerStore store)
     {
         NetworkSecurityConfig security = store.NetworkSecuritySnapshot();
+        EnterpriseIdentity.Parse(Environment.GetEnvironmentVariable("LFS_OIDC_ISSUER"),
+            Environment.GetEnvironmentVariable("LFS_OIDC_AUDIENCE"))?.Configure(services);
         services.Configure<ForwardedHeadersOptions>(options =>
         {
             options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
@@ -155,6 +157,18 @@ public static class DeploymentSecurity
         });
 
         app.UseRateLimiter();
+        if (app.Services.GetService<EnterpriseIdentity>() is { } enterprise)
+        {
+            app.Use(async (context, next) =>
+            {
+                if (!await enterprise.AllowsAsync(context, store))
+                {
+                    context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                    return;
+                }
+                await next();
+            });
+        }
         app.Use(async (context, next) =>
         {
             var path = context.Request.Path;
