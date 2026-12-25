@@ -440,6 +440,7 @@ public static class HtmlPages
             </div>
             <div id="client-root-editor" class="client-root-editor" hidden>
                 <h2 id="client-root-title">目录授权</h2>
+                <div class="row" id="client-actions"></div>
                 <div class="row">
                     <label><input id="client-all-roots" type="checkbox">允许访问全部共享目录</label>
                 </div>
@@ -665,6 +666,13 @@ const savedTheme = localStorage.getItem('lan-theme-mode') || 'auto';
 document.documentElement.dataset.theme = savedTheme;
 $('theme-mode').value = savedTheme;
 $('token').value = state.token;
+
+const rightNames = { preview:'预览', download:'下载', upload:'上传新文件', createFolder:'创建目录', delete:'删除', renameFile:'文件改名', renameFolder:'目录改名', overwrite:'覆盖原件' };
+function confirmWrite(scope, rights) {
+    const actions = Object.keys(rightNames).filter(k => !['preview','download'].includes(k) && (!rights || rights[k]));
+    return !actions.length || confirm('高风险：授予读写权限\n' + scope + '\n在授权目录内，允许的操作可能包括：' +
+        actions.map(k => rightNames[k]).join('、') + '。\n仍受设备和目录权限限制。操作可能导致原件丢失，确定授权？');
+}
 
 function normalizeRootPermission(value) {
     return value === 'readwrite' ? 'readwrite' : 'readonly';
@@ -968,7 +976,14 @@ function renderClients() {
         tr.innerHTML = `<td>${escapeHtml(c.clientName)}<br><span class="muted">${escapeHtml(c.clientId)}<br>凭据至 ${fmtTime(c.tokenExpiresAt)}</span></td><td><select class="table-select" data-client-permission><option value="readonly">只读</option><option value="readwrite">读写</option></select></td><td>${scopeText}</td><td>${c.enabled ? '启用' : '禁用'}</td><td><div class="client-actions"><button data-roots>目录权限</button><button data-extend>延长凭据</button><button data-id="${escapeHtml(c.clientId)}">${c.enabled ? '禁用' : '启用'}</button><button class="danger" data-del="${escapeHtml(c.clientId)}">撤销</button></div></td>`;
         const permissionSelect = tr.querySelector('[data-client-permission]');
         permissionSelect.value = c.permission === 'readwrite' || c.permission === 'admin' ? 'readwrite' : 'readonly';
-        permissionSelect.onchange = () => updateClient(c.clientId, { permission: permissionSelect.value }).catch(e => status(e.message, false));
+        permissionSelect.onchange = async () => {
+            if (permissionSelect.value === 'readwrite' && !confirmWrite(c.clientName, c.rights)) {
+                permissionSelect.value = 'readonly';
+                return;
+            }
+            try { await updateClient(c.clientId, { permission: permissionSelect.value }); }
+            catch (e) { permissionSelect.value = c.permission; status(e.message, false); }
+        };
         tr.querySelector('[data-roots]').onclick = () => editClientRootAccess(c.clientId);
         tr.querySelector('[data-extend]').onclick = () => updateClient(c.clientId, { extendTokenLifetime: true }).then(() => status('客户端凭据有效期已延长。')).catch(e => status(e.message, false));
         tr.querySelector('[data-id]').onclick = () => updateClient(c.clientId, { enabled: !c.enabled }).catch(e => status(e.message, false));
@@ -994,6 +1009,16 @@ function editClientRootAccess(clientId) {
 function renderClientRootEditor(client) {
     $('client-root-editor').hidden = false;
     $('client-root-title').textContent = `目录授权：${client.clientName}`;
+    $('client-actions').replaceChildren();
+    for (const [key, name] of Object.entries(rightNames)) {
+        const label = document.createElement('label');
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.dataset.right = key;
+        box.checked = client.rights?.[key] === true;
+        label.append(box, name);
+        $('client-actions').append(label);
+    }
     $('client-all-roots').checked = !client.restrictToAssignedRoots;
     $('client-root-access').innerHTML = '';
     const grants = new Map((client.rootPermissions || []).map(permission => [permission.rootId, permission.permission]));
@@ -1369,6 +1394,7 @@ async function deleteRoot(id) {
 }
 
 async function saveRootPermission(id, permission) {
+    if (permission === 'readwrite' && !confirmWrite(state.config.sharedRoots.find(r => r.id === id)?.name || id)) return;
     const updated = await api(`/api/admin/roots/${encodeURIComponent(id)}`, {
         method: 'PUT',
         headers: headers(true),
@@ -1400,7 +1426,11 @@ async function saveClientRootAccess() {
         }
     }
 
-    await updateClient(clientId, { restrictToAssignedRoots, rootPermissions });
+    const client = state.config.clients.find(c => c.clientId === clientId);
+    const rights = Object.fromEntries(Array.from($('client-actions').querySelectorAll('input'), el => [el.dataset.right, el.checked]));
+    if ((client.permission !== 'readonly' || rights.delete || rights.overwrite || rights.renameFile || rights.renameFolder) &&
+        !confirmWrite(client.clientName, rights)) return;
+    await updateClient(clientId, { restrictToAssignedRoots, rootPermissions, rights });
     closeClientRootEditor();
     status('客户端目录授权已保存。');
 }
@@ -1417,6 +1447,7 @@ async function revokeTempShare(id) {
 }
 
 async function approvePair(id, permission) {
+    if (permission === 'readwrite' && !confirmWrite('新配对设备', {upload:true, createFolder:true})) return;
     await api(`/api/admin/pairing/requests/${encodeURIComponent(id)}/approve`, { method: 'POST', headers: headers(true), body: JSON.stringify({ permission }) });
     await loadConfig();
     await loadPairRequests();
@@ -1553,6 +1584,7 @@ $('show-proxy-config').onclick = async () => {
 };
 
 $('add-root').onclick = async () => {
+    if ($('root-permission').value === 'readwrite' && !confirmWrite($('root-path').value)) return;
     try {
         const root = await api('/api/admin/roots', { method: 'POST', headers: headers(true), body: JSON.stringify({ name: $('root-name').value, path: $('root-path').value, permission: $('root-permission').value }) });
         saveRootPermissionDefault(root.permission);

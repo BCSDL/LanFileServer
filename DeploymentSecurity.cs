@@ -155,6 +155,30 @@ public static class DeploymentSecurity
         });
 
         app.UseRateLimiter();
+        app.Use(async (context, next) =>
+        {
+            var path = context.Request.Path;
+            if (!(path.StartsWithSegments("/api/download") || path.StartsWithSegments("/api/download-zip") ||
+                  path.StartsWithSegments("/api/view") || path.StartsWithSegments("/api/stream") ||
+                  path.StartsWithSegments("/api/preview") || path.StartsWithSegments("/api/thumbnail") ||
+                  path.StartsWithSegments("/api/media")))
+            {
+                await next();
+                return;
+            }
+            context.Response.Headers.CacheControl = "private, no-store";
+            string? root = path.StartsWithSegments("/api/download-zip") || path.StartsWithSegments("/api/media")
+                ? null : context.Request.Query["rootId"].FirstOrDefault();
+            var id = store.RegisterRead(context, root);
+            try
+            {
+                await next();
+            }
+            finally
+            {
+                store.FinishRead(id);
+            }
+        });
         return app;
     }
 

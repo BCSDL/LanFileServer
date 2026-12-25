@@ -188,7 +188,7 @@ public static class FileAccessHelpers
     }
 
     /// <summary>Projects a physical file or folder into API metadata.</summary>
-    public static FileItem ToFileItem(SharedRoot root, string fullPath, string? effectivePermission = null)
+    public static FileItem ToFileItem(SharedRoot root, string fullPath, string? effectivePermission = null, FileRights? rights = null)
     {
         bool isDir = Directory.Exists(fullPath);
         DateTime modifiedUtc = isDir ? Directory.GetLastWriteTimeUtc(fullPath) : File.GetLastWriteTimeUtc(fullPath);
@@ -197,6 +197,7 @@ public static class FileAccessHelpers
         return new FileItem
         {
             RootId = root.Id,
+            Rights = rights ?? new(),
             Name = Path.GetFileName(fullPath),
             Path = ToVirtualPath(root.PhysicalPath, fullPath),
             Type = isDir ? "folder" : "file",
@@ -233,7 +234,7 @@ public static class FileAccessHelpers
 
     /// <summary>在目标目录暂存上传，完整写入并关闭文件后才替换原件。</summary>
     public static async Task SaveUploadAsync(Stream source, string destination, CancellationToken cancellationToken,
-        Func<bool>? mayCommit = null, string? expectedSha256 = null)
+        Func<bool>? mayCommit = null, string? expectedSha256 = null, bool overwrite = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         string directory = Path.GetDirectoryName(destination)!;
@@ -257,7 +258,7 @@ public static class FileAccessHelpers
             {
                 throw new UnauthorizedAccessException("共享路径或写入权限已变更");
             }
-            File.Move(stage, destination, overwrite: true);
+            File.Move(stage, destination, overwrite);
         }
         catch
         {

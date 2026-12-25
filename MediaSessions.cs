@@ -71,7 +71,7 @@ internal sealed class MediaSessions
         var auth = store.Authenticate(request);
         var root = store.FindRoot(rootId);
         if (!auth.IsAuthenticated || !Permissions.CanRead(auth.Permission) || root == null ||
-            !AccessPolicy.CanRead(auth, root) || SharedRootSafety.IsProtectedSharedRoot(root.PhysicalPath))
+            !AccessPolicy.Effective(auth, root).Preview || SharedRootSafety.IsProtectedSharedRoot(root.PhysicalPath))
         {
             return null;
         }

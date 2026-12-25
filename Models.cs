@@ -278,6 +278,9 @@ public sealed class AuthorizedClient
     /// <summary>Permission granted to the client.</summary>
     public string Permission { get; set; } = Permissions.ReadOnly;
 
+    /// <summary>逐项授权，旧配置不自动开放删除、覆盖和改名。</summary>
+    public FileRights Rights { get; set; } = new();
+
     /// <summary>Whether this client can currently authenticate.</summary>
     public bool Enabled { get; set; } = true;
 
@@ -521,6 +524,9 @@ public sealed class FileItem
     /// <summary>Lightweight change token derived from size and modification time.</summary>
     public string Etag { get; set; } = "";
 
+    /// <summary>客户端操作和目录上限的交集。</summary>
+    public FileRights Rights { get; set; } = new();
+
     /// <summary>Effective permission configured for the containing shared root.</summary>
     public string Permission { get; set; } = Permissions.ReadOnly;
 }
@@ -668,6 +674,9 @@ public sealed class PairDecisionRequest
 /// <summary>Request body for updating a paired client's permission or enabled state.</summary>
 public sealed class ClientPermissionRequest
 {
+    /// <summary>省略时保留已有的操作授权。</summary>
+    public FileRights? Rights { get; set; }
+
     /// <summary>Replacement permission for the client.</summary>
     public string? Permission { get; set; }
 

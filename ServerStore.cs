@@ -17,6 +17,43 @@ public sealed class ServerStore
     };
     private readonly List<PairTicket> _pairTickets = new();
     private readonly List<PendingPairRequest> _pairRequests = new();
+    private readonly Dictionary<Guid, (string Client, string? Root, HttpContext Context)> _activeReads = new();
+
+    // 在鉴权前登记进行中的原件读取；批量请求可能跨目录，变更任一目录时保守中断。
+    internal Guid RegisterRead(HttpContext context, string? rootId)
+    {
+        lock (_sync)
+        {
+            var auth = Authenticate(context.Request);
+            if (auth.Client == null)
+            {
+                return Guid.Empty;
+            }
+            var id = Guid.NewGuid();
+            _activeReads[id] = (auth.ActorId, string.IsNullOrWhiteSpace(rootId) ? null : rootId.Trim(), context);
+            return id;
+        }
+    }
+
+    internal void FinishRead(Guid id)
+    {
+        lock (_sync)
+        {
+            _activeReads.Remove(id);
+        }
+    }
+
+    private void InterruptReads(string? clientId = null, string? rootId = null)
+    {
+        foreach (var read in _activeReads.Values.ToArray())
+        {
+            if ((clientId == null || read.Client.Equals(clientId, StringComparison.OrdinalIgnoreCase)) &&
+                (rootId == null || read.Root == null || read.Root.Equals(rootId, StringComparison.OrdinalIgnoreCase)))
+            {
+                read.Context.Abort();
+            }
+        }
+    }
 
     private ServerConfig _config;
 
@@ -444,6 +481,7 @@ public sealed class ServerStore
                     existing.Permission = Permissions.Normalize(request.Permission);
                 }
                 SaveLocked();
+                InterruptReads(rootId: existing.Id);
                 return existing;
             }
 
@@ -514,6 +552,7 @@ public sealed class ServerStore
             }
 
             SaveLocked();
+            InterruptReads(rootId: root.Id);
             return root;
         }
     }
@@ -534,6 +573,7 @@ public sealed class ServerStore
                 }
 
                 SaveLocked();
+                InterruptReads(rootId: rootId);
             }
 
             return removed > 0;
@@ -684,6 +724,8 @@ public sealed class ServerStore
             else
             {
                 existing.ClientName = pending.ClientName;
+                existing.Rights = new();
+                InterruptReads(clientId: existing.ClientId);
                 existing.Permission = normalizedPermission;
                 existing.TokenHash = SecurityHelpers.Sha256(token);
                 existing.Enabled = true;
@@ -754,6 +796,10 @@ public sealed class ServerStore
                 client.Enabled = request.Enabled.Value;
             }
 
+            if (request.Rights != null)
+            {
+                client.Rights = request.Rights;
+            }
             if (request.RestrictToAssignedRoots.HasValue)
             {
                 client.RestrictToAssignedRoots = request.RestrictToAssignedRoots.Value;
@@ -782,6 +828,11 @@ public sealed class ServerStore
             }
 
             SaveLocked();
+            if (request.Permission != null || request.Rights != null || request.Enabled == false ||
+                request.RestrictToAssignedRoots.HasValue || request.RootPermissions != null)
+            {
+                InterruptReads(clientId: clientId);
+            }
             return client;
         }
     }
@@ -796,6 +847,7 @@ public sealed class ServerStore
             if (removed > 0)
             {
                 SaveLocked();
+                InterruptReads(clientId: clientId);
             }
 
             return removed > 0;
@@ -1193,6 +1245,7 @@ public sealed class ServerStore
         foreach (var client in config.Clients)
         {
             client.Permission = Permissions.Normalize(client.Permission);
+            client.Rights ??= new();
             client.RootPermissions ??= new List<ClientRootPermission>();
             client.RootPermissions = client.RootPermissions
                 .Where(permission => !string.IsNullOrWhiteSpace(permission.RootId) && rootIds.Contains(permission.RootId.Trim()))

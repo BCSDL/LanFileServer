@@ -1,10 +1,33 @@
 namespace LanFileServer;
 
+/// <summary>客户端可执行的文件操作。写入操作还必须通过共享目录和设备写权限判断。</summary>
+public sealed record FileRights(bool Preview = true, bool Download = true, bool Upload = true,
+    bool CreateFolder = true, bool Delete = false, bool RenameFile = false, bool RenameFolder = false,
+    bool Overwrite = false);
+
 /// <summary>
 /// 统一计算管理员和客户端对共享目录的有效权限，并过滤客户端可见的实时事件。
 /// </summary>
 public static class AccessPolicy
 {
+    private static readonly FileRights Full = new(true, true, true, true, true, true, true, true);
+    private static readonly FileRights None = new(false, false, false, false);
+
+    /// <summary>统一计算普通文件、预览、批量下载及各类写入的有效权限。</summary>
+    public static FileRights Effective(AuthContext auth, SharedRoot root)
+    {
+        if (!CanRead(auth, root))
+        {
+            return None;
+        }
+        if (auth.IsAdmin)
+        {
+            return Full;
+        }
+        var rights = auth.Client?.Rights ?? None;
+        return CanWrite(auth, root) ? rights : None with { Preview = rights.Preview, Download = rights.Download };
+    }
+
     /// <summary>返回对指定共享目录的有效权限；null 表示完全不可见。</summary>
     public static string? EffectiveRootPermission(AuthContext auth, SharedRoot root)
     {

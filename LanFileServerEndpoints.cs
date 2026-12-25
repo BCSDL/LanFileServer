@@ -119,7 +119,7 @@ public static class LanFileServerEndpoints
             return Results.Ok(new
             {
                 scheme = "lan-file-access",
-                serverVersion = "2.3.0",
+                serverVersion = "3.0.0-p0",
                 capabilities = new { thumbnails = PreviewHelpers.SupportsThumbnails, validatedRanges = true, downloadMetadata = true, downloadVerification = true, resumableUploads = true, directoryUploads = true, transferHistory = true, mediaHls = MediaTools.Available, mediaTracks = MediaTools.Available },
                 version = config.Version,
                 deviceId = config.ServerId,
@@ -176,6 +176,7 @@ public static class LanFileServerEndpoints
                     x.ClientName,
                     x.Permission,
                     x.Enabled,
+                    x.Rights,
                     x.RestrictToAssignedRoots,
                     x.RootPermissions,
                     x.CreatedAt,
@@ -302,6 +303,7 @@ public static class LanFileServerEndpoints
             {
                 bool existed = store.FindRootByPath(add.Path) != null;
                 var root = store.AddRoot(add);
+                store.AddLog(request, auth, "root-grant", root.Id, root.Permission);
                 PublishRootChanged(eventHub, existed ? "updated" : "added", root);
                 return Results.Ok(root);
             }
@@ -327,6 +329,7 @@ public static class LanFileServerEndpoints
                     return Results.NotFound("共享路径不存在");
                 }
 
+                store.AddLog(request, auth, "root-grant", root.Id, root.Permission);
                 PublishRootChanged(eventHub, "updated", root);
                 return Results.Ok(root);
             }
@@ -349,6 +352,7 @@ public static class LanFileServerEndpoints
                 return Results.NotFound("共享路径不存在");
             }
 
+            store.AddLog(request, auth, "root-revoke", rootId, "ok");
             PublishRootChanged(eventHub, "removed", rootId: rootId);
             return Results.Ok(new { message = "共享路径已删除" });
         });
@@ -363,6 +367,7 @@ public static class LanFileServerEndpoints
                     client.ClientName,
                     client.Permission,
                     client.Enabled,
+                    client.Rights,
                     client.RestrictToAssignedRoots,
                     client.RootPermissions,
                     client.CreatedAt,
@@ -387,8 +392,9 @@ public static class LanFileServerEndpoints
                 return Results.NotFound("客户端不存在");
             }
 
+            store.AddLog(request, auth, "client-grant", clientId, JsonSerializer.Serialize(new { client.Enabled, client.Permission, client.Rights, client.RestrictToAssignedRoots, client.RootPermissions }));
             PublishClientChanged(eventHub, "updated", client);
-            return Results.Ok(client);
+            return Results.Ok(new { client.ClientId, client.Permission, client.Rights, client.Enabled, client.RestrictToAssignedRoots, client.RootPermissions });
         });
 
         app.MapDelete("/api/admin/clients/{clientId}", (HttpRequest request, string clientId) =>
@@ -404,6 +410,7 @@ public static class LanFileServerEndpoints
                 return Results.NotFound("客户端不存在");
             }
 
+            store.AddLog(request, auth, "client-revoke", clientId, "ok");
             eventHub.Publish("clients.changed", new Dictionary<string, object?>
             {
                 ["action"] = "removed",
@@ -512,7 +519,7 @@ public static class LanFileServerEndpoints
             return Results.BadRequest();
         }
         var root = store.FindRoot(input.RootId);
-        if (root == null || !CanWrite(auth, root) || !EnsureRootAllowed(root, out _))
+        if (root == null || !AccessPolicy.Effective(auth, root).CreateFolder || !EnsureRootAllowed(root, out _))
         {
             return WriteAccessDenied(auth);
         }
@@ -573,7 +580,7 @@ public static class LanFileServerEndpoints
         request.HttpContext.Response.Headers.CacheControl = "private, no-store";
         var auth = store.Authenticate(request);
         var root = store.FindRoot(rootId);
-        if (root == null || !CanRead(auth, root) || !EnsureRootAllowed(root, out _))
+        if (root == null || !AccessPolicy.Effective(auth, root).Download || !EnsureRootAllowed(root, out _))
         {
             return WriteAccessDenied(auth);
         }
@@ -617,7 +624,7 @@ public static class LanFileServerEndpoints
             bool matches = await FileAccessHelpers.MatchesAsync(full, digest, timeout.Token);
             var current = store.FindRoot(rootId);
             var fresh = store.Authenticate(request);
-            if (current == null || !CanRead(fresh, current) || !EnsureRootAllowed(current, out _) ||
+            if (current == null || !AccessPolicy.Effective(fresh, current).Download || !EnsureRootAllowed(current, out _) ||
                 !physical.Equals(current.PhysicalPath, SharedRootSafety.Comparison))
             {
                 return Finish(fresh.IsAuthenticated ? 403 : 401, "denied");
@@ -681,7 +688,7 @@ public static class LanFileServerEndpoints
                 var roots = store.RootSnapshot()
                     .Select(root => new { Root = root, Permission = EffectiveRootPermission(auth, root) })
                     .Where(entry => entry.Permission != null)
-                    .Select(entry => ToSharedRootFileItem(entry.Root, entry.Permission!))
+                    .Select(entry => ToSharedRootFileItem(entry.Root, entry.Permission!, AccessPolicy.Effective(auth, entry.Root)))
                     .ToList();
 
                 store.AddLog(request, auth, "list-roots", "/", "ok");
@@ -714,9 +721,10 @@ public static class LanFileServerEndpoints
                 return Results.NotFound("文件夹不存在");
             }
 
+            var rights = AccessPolicy.Effective(auth, root);
             var items = Directory.GetFileSystemEntries(fullPath)
                 .Where(p => !FileAccessHelpers.IsUploadStage(p) && !FileAccessHelpers.IsReparsePoint(p))
-                .Select(p => FileAccessHelpers.ToFileItem(root, p, effectivePermission))
+                .Select(p => FileAccessHelpers.ToFileItem(root, p, effectivePermission, rights))
                 .ToList();
 
             store.AddLog(request, auth, "list", $"{root.Id}:{path ?? "/"}", "ok");
@@ -744,7 +752,7 @@ public static class LanFileServerEndpoints
                 return Track(Results.BadRequest("共享路径不存在"));
             }
 
-            if (!CanRead(auth, root))
+            if (!AccessPolicy.Effective(auth, root).Download)
             {
                 return Track(WriteAccessDenied(auth));
             }
@@ -791,7 +799,7 @@ public static class LanFileServerEndpoints
                 return Results.BadRequest("共享路径不存在");
             }
 
-            if (!CanRead(auth, root))
+            if (!AccessPolicy.Effective(auth, root).Preview)
             {
                 return WriteAccessDenied(auth);
             }
@@ -825,7 +833,7 @@ public static class LanFileServerEndpoints
                 return Results.BadRequest("共享路径不存在");
             }
 
-            if (!CanRead(auth, root))
+            if (!AccessPolicy.Effective(auth, root).Preview)
             {
                 return WriteAccessDenied(auth);
             }
@@ -841,6 +849,7 @@ public static class LanFileServerEndpoints
                 return Results.NotFound("文件不存在");
             }
 
+            store.AddLog(request, auth, "stream", $"{root.Id}:{path}", "ok");
             return FileAccessHelpers.FileResult(fullPath, download: false, includeValidators: true);
         }).RequireRateLimiting(DeploymentSecurity.TransferRatePolicy);
 
@@ -858,7 +867,7 @@ public static class LanFileServerEndpoints
                 return Results.BadRequest("共享路径不存在");
             }
 
-            if (!CanRead(auth, root))
+            if (!AccessPolicy.Effective(auth, root).Preview)
             {
                 return WriteAccessDenied(auth);
             }
@@ -899,7 +908,7 @@ public static class LanFileServerEndpoints
                 return Results.BadRequest("共享路径不存在");
             }
 
-            if (!CanRead(auth, root))
+            if (!AccessPolicy.Effective(auth, root).Preview)
             {
                 return WriteAccessDenied(auth);
             }
@@ -944,17 +953,24 @@ public static class LanFileServerEndpoints
                 return Results.BadRequest(rootMessage);
             }
 
-            if (!CanWrite(auth, root))
+            bool overwrite = request.Headers["X-LFS-Overwrite"].ToString() == "1";
+            var rights = AccessPolicy.Effective(auth, root);
+            if (!rights.Upload || (overwrite && !rights.Overwrite))
             {
                 return WriteAccessDenied(auth);
             }
 
             string physical = root.PhysicalPath;
-            bool StillWritable()
+            bool StillWritable(bool needsFolder = false)
             {
                 var current = store.FindRoot(root.Id);
-                return current != null && physical.Equals(current.PhysicalPath, SharedRootSafety.Comparison)
-                    && CanWrite(store.Authenticate(request), current) && EnsureRootAllowed(current, out _);
+                if (current == null || !physical.Equals(current.PhysicalPath, SharedRootSafety.Comparison) ||
+                    !EnsureRootAllowed(current, out _))
+                {
+                    return false;
+                }
+                var latest = AccessPolicy.Effective(store.Authenticate(request), current);
+                return latest.Upload && (!overwrite || latest.Overwrite) && (!needsFolder || latest.CreateFolder);
             }
 
             if (!request.HasFormContentType)
@@ -1004,7 +1020,10 @@ public static class LanFileServerEndpoints
             }
 
             string targetFolder = FileAccessHelpers.SafePath(physical, path);
-            Directory.CreateDirectory(targetFolder);
+            if (!Directory.Exists(targetFolder))
+            {
+                return Results.NotFound("上传目标目录不存在");
+            }
 
             var saved = new List<string>();
             var destinations = new HashSet<string>(OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
@@ -1020,6 +1039,14 @@ public static class LanFileServerEndpoints
                 {
                     return Results.Conflict("本批次包含重名或保留名称，请重命名后重试");
                 }
+                if (!overwrite && (File.Exists(savePath) || Directory.Exists(savePath)))
+                {
+                    return Results.Conflict("同名文件已存在，未覆盖原件");
+                }
+                if (!Directory.Exists(Path.GetDirectoryName(savePath)) && !StillWritable(true))
+                {
+                    return WriteAccessDenied(store.Authenticate(request));
+                }
                 saved.Add(safeName);
             }
 
@@ -1032,13 +1059,23 @@ public static class LanFileServerEndpoints
 
                 string ResolveDestination() => FileAccessHelpers.SafePath(FileAccessHelpers.SafePath(physical, path), saved[index]);
                 string savePath = ResolveDestination();
+                bool needsFolder = !Directory.Exists(Path.GetDirectoryName(savePath));
+                if (!StillWritable(needsFolder))
+                {
+                    return WriteAccessDenied(store.Authenticate(request));
+                }
+
                 var file = form.Files[index];
                 await using var source = file.OpenReadStream();
                 try
                 {
                     await FileAccessHelpers.SaveUploadAsync(source, savePath, cancellation,
-                        () => StillWritable() && ResolveDestination() == savePath,
-                        file.Headers["X-Content-SHA256"].FirstOrDefault());
+                        () => StillWritable(needsFolder) && ResolveDestination() == savePath,
+                        file.Headers["X-Content-SHA256"].FirstOrDefault(), overwrite);
+                }
+                catch (IOException) when (!overwrite && File.Exists(savePath))
+                {
+                    return Results.Conflict("同名文件已存在，未覆盖原件");
                 }
                 catch (InvalidDataException)
                 {
@@ -1052,7 +1089,7 @@ public static class LanFileServerEndpoints
                 }
             }
 
-            store.AddLog(request, auth, "upload", $"{root.Id}:{path ?? "/"}", $"ok:{saved.Count}");
+            store.AddLog(request, auth, overwrite ? "overwrite" : "upload", $"{root.Id}:{path ?? "/"}", $"ok:{saved.Count}");
             PublishFilesChanged(eventHub, "api-upload", root, path, saved.Count);
             return Results.Ok(new { message = "文件上传成功", count = saved.Count, files = saved });
         }).RequireRateLimiting(DeploymentSecurity.TransferRatePolicy);
@@ -1078,7 +1115,7 @@ public static class LanFileServerEndpoints
                     return Results.BadRequest("共享路径已不存在，请刷新后重试");
                 }
 
-                if (!CanWrite(auth, root))
+                if (!AccessPolicy.Effective(auth, root).Delete)
                 {
                     return WriteAccessDenied(auth);
                 }
@@ -1102,6 +1139,12 @@ public static class LanFileServerEndpoints
             {
                 var item = resolved.Item;
                 string fullPath = resolved.FullPath;
+                var live = ResolveRoot(store, item.RootId);
+                if (live == null || !AccessPolicy.Effective(store.Authenticate(request), live).Delete ||
+                    !EnsureRootAllowed(live, out _) || FileAccessHelpers.SafePath(live.PhysicalPath, item.Path) != fullPath)
+                {
+                    return Results.StatusCode(403);
+                }
                 if (File.Exists(fullPath))
                 {
                     File.Delete(fullPath);
@@ -1140,7 +1183,8 @@ public static class LanFileServerEndpoints
                 return Results.BadRequest("共享路径不存在");
             }
 
-            if (!CanWrite(auth, root))
+            var rights = AccessPolicy.Effective(auth, root);
+            if (!rights.RenameFile && !rights.RenameFolder)
             {
                 return WriteAccessDenied(auth);
             }
@@ -1167,6 +1211,15 @@ public static class LanFileServerEndpoints
             if (!isFile && !isDirectory)
             {
                 return Results.NotFound("文件或文件夹不存在");
+            }
+
+            if (!(isFile ? rights.RenameFile : rights.RenameFolder))
+            {
+                return WriteAccessDenied(auth);
+            }
+            if (isFile && !string.Equals(Path.GetExtension(sourcePath), Path.GetExtension(newName), StringComparison.Ordinal))
+            {
+                return Results.BadRequest("重命名不能新增、删除或更改扩展名");
             }
 
             string parentRelative = Path.GetDirectoryName(normalizedSource.Replace('/', Path.DirectorySeparatorChar))?
@@ -1215,7 +1268,7 @@ public static class LanFileServerEndpoints
             return Results.Ok(new
             {
                 message = "重命名成功",
-                item = FileAccessHelpers.ToFileItem(root, targetPath, EffectiveRootPermission(auth, root))
+                item = FileAccessHelpers.ToFileItem(root, targetPath, EffectiveRootPermission(auth, root), AccessPolicy.Effective(auth, root))
             });
         });
 
@@ -1244,7 +1297,7 @@ public static class LanFileServerEndpoints
                 {
                     return Track(Results.BadRequest("共享路径已不存在，请刷新后重试"));
                 }
-                if (!CanRead(auth, root))
+                if (!AccessPolicy.Effective(auth, root).Download)
                 {
                     return Track(WriteAccessDenied(auth));
                 }
@@ -1409,6 +1462,7 @@ public static class LanFileServerEndpoints
                 return Results.NotFound("配对请求不存在");
             }
 
+            store.AddLog(request, auth, "pair-approved", pending.ClientId, pending.Permission);
             eventHub.Publish("pair.status", PairEventData(pending));
             eventHub.Publish("clients.changed", new Dictionary<string, object?>
             {
@@ -2068,16 +2122,6 @@ public static class LanFileServerEndpoints
         return auth.IsAuthenticated && Permissions.CanRead(auth.Permission);
     }
 
-    private static bool CanRead(AuthContext auth, SharedRoot root)
-    {
-        return AccessPolicy.CanRead(auth, root);
-    }
-
-    private static bool CanWrite(AuthContext auth, SharedRoot root)
-    {
-        return AccessPolicy.CanWrite(auth, root);
-    }
-
     private static string? EffectiveRootPermission(AuthContext auth, SharedRoot root)
     {
         return AccessPolicy.EffectiveRootPermission(auth, root);
@@ -2227,7 +2271,7 @@ public static class LanFileServerEndpoints
             : Math.Max(share.MaxDownloads - share.DownloadCount, 0);
     }
 
-    private static FileItem ToSharedRootFileItem(SharedRoot root, string effectivePermission)
+    private static FileItem ToSharedRootFileItem(SharedRoot root, string effectivePermission, FileRights rights)
     {
         DateTime modifiedUtc = Directory.Exists(root.PhysicalPath)
             ? Directory.GetLastWriteTimeUtc(root.PhysicalPath)
@@ -2242,7 +2286,8 @@ public static class LanFileServerEndpoints
             Size = 0,
             ModifiedTime = new DateTimeOffset(modifiedUtc).ToUnixTimeMilliseconds(),
             Etag = $"root-{modifiedUtc.Ticks}",
-            Permission = effectivePermission
+            Permission = effectivePermission,
+            Rights = rights
         };
     }
 

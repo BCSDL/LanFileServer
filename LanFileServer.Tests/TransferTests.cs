@@ -679,7 +679,12 @@ public sealed partial class CoreBehaviorTests
             { new StringContent(""), "files", "empty.bin" }
         };
         using var result = await http.PostAsync(url, upload);
-        result.EnsureSuccessStatusCode();
+        Assert.Equal(HttpStatusCode.Conflict, result.StatusCode);
+        Assert.Equal("original", File.ReadAllText(target));
+        Assert.False(File.Exists(Path.Combine(temp.Data, "empty.bin")));
+        http.DefaultRequestHeaders.Add("X-LFS-Overwrite", "1");
+        using var confirmed = await http.PostAsync(url, upload);
+        confirmed.EnsureSuccessStatusCode();
         Assert.Equal("new", File.ReadAllText(target));
         Assert.Equal(0, new FileInfo(Path.Combine(temp.Data, "empty.bin")).Length);
         var sorted = await http.GetFromJsonAsync<FileItem[]>($"/api/files?rootId={root.Id}&sort=type&direction=desc");
@@ -760,6 +765,7 @@ public sealed partial class CoreBehaviorTests
         using var http = LoopbackClient(app);
         http.DefaultRequestHeaders.Authorization = new("Bearer", store.AdminToken);
         var bytes = "replacement"u8.ToArray();
+        http.DefaultRequestHeaders.Add("X-LFS-Overwrite", "1");
         async Task<int> Upload(string digest)
         {
             using var form = new MultipartFormDataContent();
@@ -823,6 +829,61 @@ public sealed partial class CoreBehaviorTests
         {
             await Adb("reverse", "--remove", "tcp:19847");
         }
+    }
+
+    [Fact]
+    public async Task OperationRights_AreIndependentAndRevocable()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var root = store.AddRoot(new AddRootRequest { Path = temp.Data, Permission = Permissions.ReadWrite });
+        var pair = store.CreatePairRequest(new PairRequest { ClientId = "phone", PairCode = store.CreatePairTicket(TimeSpan.FromMinutes(2)).PairCode });
+        var token = store.ApprovePairRequest(pair.RequestId, Permissions.ReadWrite)!.IssuedToken;
+        temp.Create("file.txt", "original");
+        temp.Create("plain", "plain");
+        Directory.CreateDirectory(Path.Combine(temp.Data, "dir"));
+        await using var app = await StartLoopbackAsync(store);
+        using var phone = LoopbackClient(app);
+        phone.DefaultRequestHeaders.Authorization = new("Bearer", token);
+        using var admin = LoopbackClient(app);
+        admin.DefaultRequestHeaders.Authorization = new("Bearer", store.AdminToken);
+        async Task Grant(FileRights rights)
+        {
+            using var response = await admin.PostAsJsonAsync("/api/admin/clients/phone", new { rights });
+            response.EnsureSuccessStatusCode();
+            Assert.DoesNotContain("tokenHash", await response.Content.ReadAsStringAsync());
+        }
+        async Task<int> Rename(string path, string newName)
+        {
+            using var response = await phone.PostAsJsonAsync("/api/files/rename", new { rootId = root.Id, path, newName });
+            return (int)response.StatusCode;
+        }
+        Assert.Equal(403, await Rename("file.txt", "new.txt"));
+        var rights = new FileRights(Preview: false, Download: false, RenameFile: true);
+        await Grant(rights);
+        string query = $"?rootId={root.Id}&path=/file.txt";
+        foreach (var path in new[] { "download", "stream", "view", "thumbnail", "preview/text" })
+        {
+            using var denied = await phone.GetAsync("/api/" + path + query);
+            Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+        }
+        var batch = new { items = new[] { new { rootId = root.Id, path = "/file.txt" } } };
+        Assert.Equal(HttpStatusCode.Forbidden, (await phone.PostAsJsonAsync("/api/download-zip", batch)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await phone.PostAsJsonAsync("/api/files/delete", batch)).StatusCode);
+        var list = await phone.GetFromJsonAsync<FileItem[]>($"/api/files?rootId={root.Id}");
+        Assert.All(list!, item => Assert.Equal(rights, item.Rights));
+        Assert.Equal(403, await Rename("dir", "other"));
+        Assert.Equal(400, await Rename("plain", "new.txt"));
+        Assert.Equal(400, await Rename("file.txt", "new"));
+        Assert.Equal(400, await Rename("file.txt", "new.pdf"));
+        Assert.Equal(200, await Rename("file.txt", "new.txt"));
+        Assert.Equal("original", File.ReadAllText(Path.Combine(temp.Data, "new.txt")));
+        await Grant(new FileRights(RenameFolder: true));
+        Assert.Equal(403, await Rename("new.txt", "file.txt"));
+        Assert.Equal(200, await Rename("dir", "other"));
+        store.UpdateRoot(root.Id, new UpdateRootRequest { Permission = Permissions.ReadOnly });
+        Assert.Equal(403, await Rename("other", "dir"));
+        Assert.True(new ServerStore(AppContext.BaseDirectory).Clients().Single().Rights.RenameFolder);
     }
 
     private static string Hash(byte[] bytes) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));

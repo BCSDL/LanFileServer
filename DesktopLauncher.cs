@@ -124,6 +124,13 @@ public static class DesktopLauncher
 
             if (dialog.ShowDialog() == DialogResult.OK)
             {
+                if (Permissions.CanWrite(selectedPermission) && MessageBox.Show(
+                    $"高风险：将共享目录设为读写。\n{dialog.SelectedPath}\n获授权的客户端可新增文件，另有授权时还可删除、改名或覆盖原件。确定继续？",
+                    "确认读写权限", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                {
+                    return;
+                }
                 selectedPath = dialog.SelectedPath;
             }
         });

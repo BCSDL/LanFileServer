@@ -195,7 +195,7 @@ internal sealed class ResumableUploads
                 return result;
             }
             var root = _store.FindRoot(file.RootId);
-            if (root == null || !AccessPolicy.CanWrite(auth, root) || SharedRootSafety.IsProtectedSharedRoot(root.PhysicalPath)
+            if (root == null || !AccessPolicy.Effective(auth, root).Upload || SharedRootSafety.IsProtectedSharedRoot(root.PhysicalPath)
                 || (item != null && item.RootPath != root.PhysicalPath))
             {
                 return Fail(Results.StatusCode(403), "共享目录不可写或授权已变更");
@@ -408,7 +408,7 @@ internal sealed class ResumableUploads
     {
         var auth = _store.Authenticate(request);
         var root = _store.FindRoot(item.File.RootId);
-        if (root == null || !AccessPolicy.CanWrite(auth, root) || Owner(auth) != item.Owner ||
+        if (root == null || !AccessPolicy.Effective(auth, root).Upload || Owner(auth) != item.Owner ||
             root.PhysicalPath != item.RootPath || SharedRootSafety.IsProtectedSharedRoot(root.PhysicalPath) ||
             item.File.Size > _store.NetworkSecuritySnapshot().MaxUploadBytes)
         {
