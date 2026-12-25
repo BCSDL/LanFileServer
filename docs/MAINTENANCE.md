@@ -107,7 +107,7 @@ Windows 发布后执行 `LanFileServer.exe --check-storage`，应打印 `SQLite 
 - `CertificateHelpers.cs`：HTTPS 证书加载、自签名证书生成和证书指纹计算。
 - `ServerEventHub.cs`：SSE 实时事件总线，供移动端接收服务端状态变化。
 - `SharedRootWatcherService.cs`：监听共享路径内文件变化，并发送防抖后的文件变动事件。
-- `PreviewHelpers.cs`：文本摘要和图片缩略图生成逻辑。
+- `PreviewHelpers.cs`：有限长度的纯文本摘要。
 - `WindowsIntegration.cs`：Windows 服务、开机自启动、右键菜单注册和卸载。
 - `DiscoveryBroadcastService.cs`：局域网 UDP 设备广播。
 - `Models.cs`：配置、授权、共享路径、临时分享和请求模型。
@@ -201,7 +201,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\New-Packages.ps1
 - 客户端实时同步优先接入 `GET /api/events`。该接口使用 SSE，要求客户端 bearer token，事件只提示“哪里变了”，客户端仍通过原 API 刷新真实数据。目录和客户端事件会按当前客户端授权过滤，不得恢复为全量广播。
 - 配对前客户端没有 token，因此配对阶段使用 `GET /api/pair/events?requestId=...` 监听 `pair.status`，收到批准后再调用 `/api/pair/status` 取 token。
 - 当前事件类型包括 `device.updated`、`network-security.changed`、`roots.changed`、`files.changed`、`pair.requested`、`pair.status`、`clients.changed`、`temp-shares.changed`。
-- 移动端预览可使用 `GET /api/preview/text` 获取文本摘要、`GET /api/thumbnail` 获取图片缩略图、`GET /api/stream` 做音视频或 PDF 的 range 流式读取。
+- 移动端预览可使用 `GET /api/preview/text` 获取文本摘要、`GET /api/stream` 做音视频或 PDF 的 range 流式读取。
 - `GET /api/files` 返回的每个项目都包含共享根目录的有效 `permission`，移动端应据此隐藏或禁用上传、删除和重命名入口。
 - 移动端写操作使用 `POST /api/upload`、`POST /api/files/delete` 和 `POST /api/files/rename`；三者都要求客户端与共享根目录同时具有写权限，且禁止删除或重命名共享根目录本身。无效或撤销的 token 返回 `401`，已认证但权限不足返回 `403`。
 - 新增 Windows 注册表或服务逻辑时，必须同步检查安装和卸载路径。

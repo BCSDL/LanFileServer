@@ -133,9 +133,6 @@ try {
         "LanFileServerEndpoints.cs",
         "LanFileServerStartup.cs",
         "LocalSecretProtector.cs",
-        "MediaSessions.cs",
-        "MediaTools.cs",
-        "MediaTracks.cs",
         "Models.cs",
         "PreviewHelpers.cs",
         "Program.cs",
@@ -155,7 +152,6 @@ try {
         "SharedRootSafety.cs",
         "SharedRootWatcherService.cs",
         "WindowsIntegration.cs",
-        "WindowsThumbnail.cs",
         "ZipDownload.cs"
     )
 
@@ -171,7 +167,6 @@ try {
         "src/LanFileServer.Server/LanFileServer.Server.csproj",
         "src/LanFileServer.Server/Program.cs",
         "src/LanFileServer.Server/PortableState.cs",
-        "src/LanFileServer.Server/PortableThumbnail.cs",
         "docker/Dockerfile",
         "docker/compose.yaml"
     )

@@ -26,7 +26,6 @@ public static class LanFileServerEndpoints
         MapDeviceEndpoints(app, store);
         MapAdminEndpoints(app, store, eventHub);
         MapFileEndpoints(app, store, eventHub);
-        MediaSessions.Map(app, store);
         MapPairingEndpoints(app, store, eventHub);
         MapTempShareEndpoints(app, store, eventHub);
 
@@ -119,8 +118,8 @@ public static class LanFileServerEndpoints
             return Results.Ok(new
             {
                 scheme = "lan-file-access",
-                serverVersion = "3.0.0-p0",
-                capabilities = new { thumbnails = PreviewHelpers.SupportsThumbnails, validatedRanges = true, downloadMetadata = true, downloadVerification = true, resumableUploads = true, directoryUploads = true, transferHistory = true, mediaHls = MediaTools.Available, mediaTracks = MediaTools.Available },
+                serverVersion = "3.0.0-p1",
+                capabilities = new { thumbnails = false, validatedRanges = true, downloadMetadata = true, downloadVerification = true, resumableUploads = true, directoryUploads = true, transferHistory = true, mediaHls = false, mediaTracks = false },
                 version = config.Version,
                 deviceId = config.ServerId,
                 deviceName = config.ServerName,
@@ -924,18 +923,7 @@ public static class LanFileServerEndpoints
                 return Results.NotFound("文件不存在");
             }
 
-            if (!PreviewHelpers.SupportsThumbnails)
-            {
-                return Results.StatusCode(StatusCodes.Status501NotImplemented);
-            }
-            try
-            {
-                return Results.File(PreviewHelpers.CreateThumbnail(fullPath, size), "image/jpeg");
-            }
-            catch (Exception ex)
-            {
-                return Results.BadRequest(ex.Message);
-            }
+            return Results.StatusCode(StatusCodes.Status501NotImplemented);
         });
 
         app.MapPost("/api/upload", async (HttpRequest request, string? rootId, string? path) =>

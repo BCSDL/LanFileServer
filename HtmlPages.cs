@@ -303,11 +303,7 @@ public static class HtmlPages
         .table-select { width: 100%; min-width: 0; }
         .client-actions { display: flex; gap: 5px; flex-wrap: wrap; }
         .client-root-editor { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
-        #media-tools, #transfer-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
-        #media-tools select, #media-tools input { min-width: 0; width: auto; }
-        #media-tools label { display: inline-flex; align-items: center; gap: 6px; }
-        #media-list > div { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
-        #media-list span { flex: 1 1 200px; overflow-wrap: anywhere; }
+        #transfer-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
         #transfer-tools input { flex: 1 1 160px; min-width: 0; max-width: 330px; }
         #transfer-tools select { min-width: 0; width: auto; }
         #transfer-stats { margin-left: auto; color: var(--muted); }
@@ -565,16 +561,6 @@ public static class HtmlPages
         <div id="storage-list" class="muted"></div>
     </section>
 
-    <section class="panel">
-        <h2>兼容播放</h2>
-        <div id="media-tools">
-            <label><input type="checkbox" id="media-enabled">按需转换</label>
-            <select id="media-engine" aria-label="编码器"><option value="auto">自动加速</option><option value="cpu">CPU 软件编码</option><option value="nvidia">NVIDIA NVENC</option><option value="intel">Intel QSV</option><option value="amd">AMD AMF</option></select>
-            <select id="media-height" aria-label="画质上限"><option value="1080">最高 1080p</option><option value="720">最高 720p</option><option value="480">最高 480p</option></select>
-            <button id="media-save" disabled>保存</button><span class="muted" id="media-state"></span>
-        </div>
-        <div id="media-list" class="muted"></div>
-    </section>
 
     <section class="panel">
         <h2>传输任务</h2>
@@ -1166,63 +1152,9 @@ $('storage-refresh').onclick = loadStorage;
 document.addEventListener('visibilitychange', loadStorage);
 setInterval(loadStorage, 30000);
 
-let mediaDirty = false;
-for (const key of ['media-engine','media-height','media-enabled']) {
-    $(key).onchange = () => { mediaDirty = true; $('media-save').disabled = false; };
-}
-async function loadMedia() {
-    const token = state.token;
-    if (!token || document.hidden) return;
-    try {
-        const data = await api('/api/admin/media', {headers:headers(), cache:'no-store'});
-        if (state.token !== token) return;
-        if (!mediaDirty) {
-            $('media-enabled').checked = data.settings.enabled;
-            $('media-height').value = data.settings.height;
-            $('media-engine').value = data.settings.engine;
-        }
-        $('media-state').textContent = !data.available ? '未安装 FFmpeg 或 FFprobe' :
-            data.settings.enabled ? '已就绪 · ' + data.sessions.length + ' 个会话' : '仅原片播放';
-        $('media-list').replaceChildren(...data.sessions.map(s => {
-            const row = document.createElement('div');
-            const label = document.createElement('span');
-            const tech = document.createElement('span');
-            const stop = document.createElement('button');
-            const mode = {remux:'无损转封装',audio:'音轨转换',video:'视频转码'}[s.mode];
-            label.textContent = s.name + ' · ' + s.client;
-            const timing = s.subtitleOffsetMs ? (s.subtitleOffsetMs < 0 ? '提前 ' : '延后 ') + Math.abs(s.subtitleOffsetMs)/1000 + ' 秒' : '';
-            tech.textContent = [mode,s.codec,s.encoder,s.audio ? '音轨 '+s.audio : '',s.subtitle ? '字幕 '+s.subtitle : '',timing,s.speed ? s.speed+'×' : '',fmtSize(s.bytes),s.status+' '+s.part+'/'+s.total].filter(Boolean).join(' · ');
-            stop.className = 'danger';
-            stop.textContent = '停止';
-            stop.onclick = async () => {
-                try {
-                    await api('/api/admin/media/'+encodeURIComponent(s.id), {method:'DELETE',headers:headers()});
-                    await loadMedia();
-                } catch { status('停止播放失败', false); }
-            };
-            row.append(label,tech,stop);
-            return row;
-        }));
-    } catch {
-        $('media-state').textContent = '无法获取播放状态';
-        $('media-list').replaceChildren();
-    }
-}
-$('media-save').onclick = async () => {
-    if ($('media-list').childElementCount && !confirm('保存后将停止当前兼容播放会话，继续吗？')) return;
-    try {
-        await api('/api/admin/media', {method:'PUT', headers:headers(true), body:JSON.stringify({
-            enabled:$('media-enabled').checked, engine:$('media-engine').value, height:Number($('media-height').value)
-        })});
-        mediaDirty = false;
-        $('media-save').disabled = true;
-        await loadMedia();
-    } catch { status('无法保存媒体设置', false); }
-};
 async function loadTransfers() {
     if (transferBusy || !state.token || document.hidden) return;
     transferBusy = true;
-    void loadMedia();
     const token = state.token;
     try {
         const data = await api('/api/admin/transfers', { headers: headers(), cache: 'no-store' });
