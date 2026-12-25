@@ -27,16 +27,40 @@ public sealed partial class CoreBehaviorTests
         return buffer.ToArray();
     }
 
+    // 生成一条 320x180 的 PGS 测试轨：4 到 10 秒显示白色条块，覆盖分段边界。
+    private static void WriteBitmapSample(string path)
+    {
+        using var file = File.Create(path);
+        void Packet(int second, byte type, byte[] bytes)
+        {
+            int pts = second * 90000;
+            file.Write([0x50, 0x47, (byte)(pts >> 24), (byte)(pts >> 16), (byte)(pts >> 8), (byte)pts,
+                0, 0, 0, 0, type, (byte)(bytes.Length >> 8), (byte)bytes.Length]);
+            file.Write(bytes);
+        }
+        Packet(4, 0x16, [1, 64, 0, 180, 0x20, 0, 0, 0x80, 0, 0, 1, 0, 1, 0, 0, 0, 120, 0, 140]);
+        Packet(4, 0x17, [1, 0, 0, 120, 0, 140, 0, 48, 0, 12]);
+        Packet(4, 0x14, [0, 0, 0, 16, 128, 128, 0, 1, 235, 128, 128, 255]);
+        byte[] rows = Enumerable.Range(0, 12).SelectMany(_ => new byte[] { 0, 0xb0, 1, 0, 0 }).ToArray();
+        Packet(4, 0x15, [0, 1, 0, 0xc0, 0, 0, 64, 0, 48, 0, 12, .. rows]);
+        Packet(4, 0x80, []);
+        Packet(10, 0x16, [1, 64, 0, 180, 0x20, 0, 1, 0, 0, 0, 0]);
+        Packet(10, 0x80, []);
+    }
+
     private static async Task<string> TrackSample(string directory)
     {
         string path = Path.Combine(directory, "样片 #1+2.mkv");
         string captions = Path.ChangeExtension(path, "zh.srt");
+        string bitmap = Path.Combine(directory, "synthetic.sup");
+        WriteBitmapSample(bitmap);
         File.WriteAllText(captions, "1\n00:00:04,000 --> 00:00:10,000\nCROSS SEGMENT\n\n");
         await MediaCommand("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=black:s=320x180:r=24",
             "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
-            "-f", "srt", "-i", captions, "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:s",
+            "-f", "srt", "-i", captions, "-itsoffset", "4", "-f", "sup", "-i", bitmap,
+            "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:s", "-map", "4:s",
             "-c:v", "libx264", "-g", "24", "-c:a", "aac", "-metadata:s:a:0", "language=eng",
-            "-metadata:s:a:1", "language=zho", "-c:s", "srt", "-t", "16", path);
+            "-metadata:s:a:1", "language=zho", "-c:s:0", "srt", "-c:s:1", "copy", "-t", "16", path);
         File.WriteAllText(captions, "1\n00:00:11,000 --> 00:00:15,000\nEXTERNAL\n\n");
         File.WriteAllText(Path.Combine(directory, "other.srt"), "not a matching file");
         return path;
@@ -54,6 +78,12 @@ public sealed partial class CoreBehaviorTests
         var store = new ServerStore(AppContext.BaseDirectory);
         var root = store.AddRoot(new AddRootRequest { Path = temp.Data, Name = "samples" });
         var path = await TrackSample(temp.Data);
+        var times = await MediaCommand("ffprobe", "-v", "error", "-select_streams", "s:1",
+            "-show_entries", "packet=pts_time", "-of", "csv=p=0", path);
+        var stamps = System.Text.Encoding.ASCII.GetString(times).Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(v => double.Parse(v, System.Globalization.CultureInfo.InvariantCulture)).ToArray();
+        Assert.InRange(stamps.First(), 3.9, 4.1);
+        Assert.InRange(stamps.Last(), 9.9, 10.1);
         await using var app = await StartLoopbackAsync(store);
         using var http = LoopbackClient(app);
         string query = $"?rootId={root.Id}&path={Uri.EscapeDataString("/" + Path.GetFileName(path))}";
@@ -65,22 +95,28 @@ public sealed partial class CoreBehaviorTests
         Assert.Equal(2, list.GetProperty("audio").GetArrayLength());
         Assert.Contains("zho", list.GetProperty("audio")[1].GetProperty("label").GetString());
         var captions = list.GetProperty("subtitles");
-        Assert.Equal(2, captions.GetArrayLength());
+        Assert.Equal(30000, list.GetProperty("subtitleOffsetLimitMs").GetInt32());
+        Assert.Equal(3, captions.GetArrayLength());
         Assert.Equal("s0", captions[0].GetProperty("id").GetString());
-        string external = captions[1].GetProperty("id").GetString()!;
+        Assert.Contains("PGS", captions[1].GetProperty("label").GetString());
+        string external = captions[2].GetProperty("id").GetString()!;
         Assert.StartsWith("f", external);
-        Assert.False(captions[1].TryGetProperty("sidecar", out _));
+        Assert.False(captions[2].TryGetProperty("sidecar", out _));
         Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsync(start + "&subtitle=s0", null)).StatusCode);
         start += "&revision=" + list.GetProperty("revision").GetString();
         Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsync(start + "&subtitle=other.srt", null)).StatusCode);
         Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsync(start + "&audio=2", null)).StatusCode);
-        async Task<string> Open(int audio, string caption)
+        Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsync(start + "&subtitleOffsetMs=100", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsync(start + "&subtitle=s1&subtitleOffsetMs=-30001", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsync(start + "&subtitle=s1&subtitleOffsetMs=30001", null)).StatusCode);
+        async Task<string> Open(int audio, string caption, int shift = 0)
         {
-            using var response = await http.PostAsync(start + $"&audio={audio}&subtitle={caption}", null);
+            using var response = await http.PostAsync(start + $"&audio={audio}&subtitle={caption}&subtitleOffsetMs={shift}", null);
             response.EnsureSuccessStatusCode();
             var result = await response.Content.ReadFromJsonAsync<JsonElement>();
             Assert.Equal(audio, result.GetProperty("audio").GetInt32());
             Assert.Equal(caption, result.GetProperty("subtitle").GetString());
+            Assert.Equal(shift, result.GetProperty("subtitleOffsetMs").GetInt32());
             Assert.Equal(caption == "" ? "remux" : "video", result.GetProperty("mode").GetString());
             return "/api/media/" + result.GetProperty("id").GetString();
         }
@@ -108,13 +144,97 @@ public sealed partial class CoreBehaviorTests
         Assert.False(await Lit(embedded, 1, 5));
         Assert.True(await Lit(embedded, 0, 5));
         Assert.False(await Lit(embedded, 0, 1));
+        (await http.DeleteAsync(embedded)).EnsureSuccessStatusCode();
+        foreach (var id in new[] { "s1", "s0" })
+        {
+            var late = await Open(1, id, 2000);
+            Assert.True(await Lit(late, 1, 5), $"Delayed {id} missing at 11s");
+            Assert.False(await Lit(late, 0, 5), $"Delayed {id} visible at 5s");
+            Assert.False(await Lit(late, 2, 1), $"Delayed {id} visible at 13s");
+            (await http.DeleteAsync(late)).EnsureSuccessStatusCode();
+            var early = await Open(1, id, -2000);
+            Assert.True(await Lit(early, 1, 1), $"Early {id} missing at 7s");
+            Assert.True(await Lit(early, 0, 3), $"Early {id} missing at 3s");
+            Assert.False(await Lit(early, 1, 3), $"Early {id} visible at 9s");
+            (await http.DeleteAsync(early)).EnsureSuccessStatusCode();
+        }
         var sidecar = await Open(1, external);
         Assert.True(await Lit(sidecar, 2, 1));
         Assert.False(await Lit(sidecar, 1, 2));
+        var beyond = await Open(1, "s1", 30000);
+        Assert.False(await Lit(beyond, 1, 2));
+        (await http.DeleteAsync(beyond)).EnsureSuccessStatusCode();
+        var before = await Open(1, "s1", -30000);
+        Assert.False(await Lit(before, 0, 2));
+        (await http.DeleteAsync(before)).EnsureSuccessStatusCode();
         File.Delete(Path.ChangeExtension(path, "zh.srt"));
         Assert.Equal(HttpStatusCode.Forbidden, (await http.GetAsync(sidecar + "/2.ts")).StatusCode);
         Assert.Equal(HttpStatusCode.Conflict, (await http.PostAsync(start + "&subtitle=" + external, null)).StatusCode);
         Assert.Empty(Directory.GetDirectories(AppPaths.ConfigDirectory, "captions-*"));
+    }
+
+    [Fact]
+    public async Task Media_BitmapSeekAndClear()
+    {
+        if (!MediaTools.Available)
+        {
+            Assert.NotEqual("1", Environment.GetEnvironmentVariable("LFS_REQUIRE_MEDIA"));
+            return;
+        }
+        using var temp = new TransferDirectory();
+        var path = await TrackSample(temp.Data);
+        var sample = Path.Combine(temp.Data, "late.mkv");
+        await MediaCommand("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=black:s=320x180:r=24",
+            "-itsoffset", "66", "-fix_sub_duration", "-i", path, "-map", "0:v", "-map", "1:s:1", "-map", "1:s:1",
+            "-map", "1:s:1", "-c:v", "libx264", "-g", "24", "-c:s:0", "dvdsub", "-c:s:1", "dvbsub", "-c:s:2", "copy",
+            "-t", "90", sample);
+        var tracks = await MediaTools.Inspect(new FileInfo(sample), default);
+        Assert.Equal(3, tracks.Subtitles.Length);
+        foreach (var track in tracks.Subtitles)
+        {
+            Assert.True(track.Bitmap);
+            var plan = await MediaTools.Plan(sample, tracks, 480, 0, false, track, default);
+            Assert.Null(plan.Captions);
+            var segment = await MediaTools.Segment(sample, plan, 12, "cpu", default);
+            string ts = Path.Combine(temp.Data, "bitmap.ts");
+            File.WriteAllBytes(ts, segment.Data);
+            var frames = await MediaCommand("ffmpeg", "-v", "error", "-i", ts, "-vf", "fps=1", "-pix_fmt",
+                "gray", "-f", "rawvideo", "pipe:1");
+            const int frameSize = 320 * 180;
+            Assert.Equal(6 * frameSize, frames.Length);
+            Assert.True(frames.Take(frameSize).Count(b => b > 50) > 10, $"Seek failed: {track.Codec}");
+            Assert.True(frames.TakeLast(frameSize).All(b => b < 50), $"Clear failed: {track.Codec}");
+            var empty = await MediaTools.Segment(sample, plan, 0, "cpu", default);
+            Assert.Equal(0x47, empty.Data[0]);
+        }
+    }
+
+    // 显卡实测需要显式启用，回退软编或仅硬编码均不能冒充完整的 GPU 管线。
+    [Fact]
+    public async Task Media_NvidiaPipeline()
+    {
+        if (Environment.GetEnvironmentVariable("LFS_MEDIA_NVIDIA") != "1")
+        {
+            return;
+        }
+        using var temp = new TransferDirectory();
+        string sample = Path.Combine(temp.Data, "scale.mp4");
+        await MediaCommand("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=black:s=1920x1080:r=24",
+            "-c:v", "libx264", "-preset", "ultrafast", "-t", "8", sample);
+        File.WriteAllText(Path.ChangeExtension(sample, "srt"), "1\n00:00:01,000 --> 00:00:05,000\nGPU\n\n");
+        var tracks = await MediaTools.Inspect(new FileInfo(sample), default);
+        foreach (var track in new MediaTrack?[] { null, tracks.Subtitles.Single() })
+        {
+            var plan = await MediaTools.Plan(sample, tracks, 720, 0, false, track, default);
+            var segment = await MediaTools.Segment(sample, plan, 0, "auto", default);
+            Assert.Equal("NVDEC + CUDA + NVENC", segment.Encoder);
+            string ts = Path.Combine(temp.Data, "gpu.ts");
+            File.WriteAllBytes(ts, segment.Data);
+            var pixels = await MediaCommand("ffmpeg", "-v", "error", "-i", ts, "-ss", "3", "-frames:v", "1",
+                "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1");
+            Assert.Equal(1280 * 720, pixels.Length);
+            Assert.Equal(track != null, pixels.Count(b => b > 100) > 10);
+        }
     }
 
     // 可选联调：只对 USB 反向映射开放临时回环实例，测试包和服务器仅共享合成数据。

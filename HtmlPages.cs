@@ -1165,7 +1165,8 @@ async function loadMedia() {
             const stop = document.createElement('button');
             const mode = {remux:'无损转封装',audio:'音轨转换',video:'视频转码'}[s.mode];
             label.textContent = s.name + ' · ' + s.client;
-            tech.textContent = [mode,s.codec,s.encoder,s.audio ? '音轨 '+s.audio : '',s.subtitle ? '字幕 '+s.subtitle : '',s.speed ? s.speed+'×' : '',fmtSize(s.bytes),s.status+' '+s.part+'/'+s.total].filter(Boolean).join(' · ');
+            const timing = s.subtitleOffsetMs ? (s.subtitleOffsetMs < 0 ? '提前 ' : '延后 ') + Math.abs(s.subtitleOffsetMs)/1000 + ' 秒' : '';
+            tech.textContent = [mode,s.codec,s.encoder,s.audio ? '音轨 '+s.audio : '',s.subtitle ? '字幕 '+s.subtitle : '',timing,s.speed ? s.speed+'×' : '',fmtSize(s.bytes),s.status+' '+s.part+'/'+s.total].filter(Boolean).join(' · ');
             stop.className = 'danger';
             stop.textContent = '停止';
             stop.onclick = async () => {

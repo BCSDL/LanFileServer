@@ -1,4 +1,4 @@
-# 兼容播放（2.1.0）
+# 兼容播放（2.2.0）
 
 ## 安装
 
@@ -19,11 +19,23 @@
 
 打开“自动”或“兼容”，在播放器上方选择音轨或字幕，等待重新缓冲。音轨切换时如视频可复用，会尽量避免重新编码画面。字幕只烧入预览分段，不会写回视频。管理页“兼容播放”可查看本次会话的音轨编号（从 1 起）与字幕。原片模式不应用服务端选轨。
 
-- 内嵌文本支持 SubRip、ASS、SSA、mov_text、text、WebVTT。PGS、DVD 等图形字幕暂不显示。不会安装视频附带字体。请确认 FFmpeg 的 `ffmpeg -filters` 列表包含 `ass`，系统有对应语言字体；Linux 容器显示中文可安装 fonts-noto-cjk。
+- 选择字幕后，点「同步」调整到提前或延后最多 30 秒。拖动粗调，点按钮以 0.1 秒微调，点「应用」只重新缓冲一次。字幕提前出现时选择延后，晚出现时选择提前。「归零」后再点「应用」恢复原时间。切换字幕轨会清除本次偏移。
+- 内嵌图形支持蓝光 PGS、DVD/VobSub、DVB。按原画布比例叠加后再缩放，向前读取最多 60 秒字幕来还原跳转位置，超长静态字幕或时间戳异常的文件可能需要从前面开始播放。暂不读取外挂 SUP、IDX/SUB 或进行 OCR。FFmpeg 需要对应解码器和 overlay 滤镜。
+- 内嵌文本支持 SubRip、ASS、SSA、mov_text、text、WebVTT。不会安装视频附带字体。请确认 FFmpeg 的 `ffmpeg -filters` 列表包含 `ass`，系统有对应语言字体；Linux 容器显示中文可安装 fonts-noto-cjk。
 - 外挂用 UTF-8，和视频放在同一目录。例如「旅行.mkv」可搭配「旅行.srt」「旅行.zh-CN.ass」「旅行.en.vtt」「旅行.ssa」。后缀仅用字母、数字、点、连字符、下划线。扫描前 10000 个文件，音轨、字幕各最多 32 条；单个外挂及转换后的 ASS 各限 4 MiB。内嵌轨需先提取，超时可改用外挂。
 - 服务端把所选字幕暂存在会话内存，按段渲染时在配置目录创建随机子目录，渲染结束删除临时 ASS。异常断电后应在停止服务时检查残留的 captions- 目录。字幕变动后请重新打开文件。
 
+## 硬件加速
+
+「自动加速」和「NVIDIA」在 8 位 yuv420p 的 H.264、HEVC、VP9、AV1 视频需要降低高度时，优先用 NVDEC 解码、CUDA 缩放、NVENC 编码。无字幕时避免下载原始画面到 CPU。文本字幕只取回缩小后的画面交给 libass。图形字幕用 CPU 合成后可用硬件编码。转封装不需要显卡。
+
+管理页显示实际路径。「NVDEC + CUDA + NVENC」为三阶段硬件加速，h264_nvenc 为仅硬件编码，libx264 为软件回退。硬件初始化可能增加首段等待时间。快速路径失败后，本次会话后续分段沿用成功的回退路径。可在管理页选择 CPU、Intel QSV 或 AMD AMF。只有本机驱动、服务账户权限和 FFmpeg 功能同时满足时才能硬编。
+
 ## 接口与回归
+
+2.2 的轨道列表返回 subtitleOffsetLimitMs（30000）。有字幕时可在启动请求传整数 subtitleOffsetMs，正数延后，负数提前，默认 0。服务端回显实际偏移；超出范围、未选字幕却设置非零偏移返回 400。旧服务器缺少上限时不展示调节入口。原有接口、选轨 ID 和配对方式不变。
+
+Media_BitmapSeekAndClear 验证 PGS、DVD、DVB 直接跳转后叠加和消失；Media_TracksAudioAndCaptionTiming 验证提前、延后和边界。已安装 NVIDIA 驱动的机器可额外设置 LFS_MEDIA_NVIDIA=1，运行 Media_NvidiaPipeline，验证实际硬件路径、画面尺寸与字幕像素。USB 联调只在单独授权的测试设备上进行。
 
 GET /api/media/tracks?rootId=...&path=... 返回 revision 和 audio、subtitles 两个数组（每项有 id、label）。只使用列表返回的编号。POST /api/media/start 选择轨道时附带 revision、audio（数字）或 subtitle（字符串），例如 audio=1、subtitle=s0；不传字幕表示关闭。响应回显实际 audio 和 subtitle。文件版本变化返回 409，请重新查询；无效选轨返回 400；工具不可用返回 503。2.0 的纯音轨参数仍兼容。
 

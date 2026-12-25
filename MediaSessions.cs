@@ -7,6 +7,7 @@ namespace LanFileServer;
 internal sealed class MediaSessions
 {
     internal sealed record Settings(bool Enabled = true, string Engine = "auto", int Height = 1080);
+    private const int SubtitleOffsetLimitMs = 30000;
     private sealed class Session(string owner, string client, string root, string path, FileInfo file, MediaPlan plan, string engine)
     {
         internal readonly string Id = Guid.NewGuid().ToString("N");
@@ -96,7 +97,7 @@ internal sealed class MediaSessions
     private static IResult Busy() => Results.StatusCode(429);
 
     private async Task<IResult> Start(ServerStore store, HttpRequest request, string rootId, string path, int height,
-        bool force, int? audio, string? subtitle, string? revision, bool inspect = false)
+        bool force, int? audio, string? subtitle, string? revision, int subtitleOffsetMs = 0, bool inspect = false)
     {
         request.HttpContext.Response.Headers.CacheControl = "private, no-store";
         var auth = store.Authenticate(request);
@@ -105,6 +106,8 @@ internal sealed class MediaSessions
             return Results.Unauthorized();
         }
         if (height is not (0 or 480 or 720 or 1080) || audio is < 0 or > 31 ||
+            subtitleOffsetMs is < -SubtitleOffsetLimitMs or > SubtitleOffsetLimitMs ||
+            (subtitleOffsetMs != 0 && string.IsNullOrEmpty(subtitle)) ||
             subtitle?.Length > 33 || (!string.IsNullOrEmpty(subtitle) && string.IsNullOrEmpty(revision)))
         {
             return Results.BadRequest();
@@ -140,7 +143,7 @@ internal sealed class MediaSessions
                 {
                     return Results.StatusCode(409);
                 }
-                return Results.Ok(new { tracks.Revision, tracks.Audio, tracks.Subtitles });
+                return Results.Ok(new { tracks.Revision, tracks.Audio, tracks.Subtitles, subtitleOffsetLimitMs = SubtitleOffsetLimitMs });
             }
             if (revision != null && revision != tracks.Revision)
             {
@@ -153,14 +156,14 @@ internal sealed class MediaSessions
                 return Results.BadRequest();
             }
             var plan = await MediaTools.Plan(file.FullName, tracks,
-                height == 0 ? settings.Height : Math.Min(height, settings.Height), selected, force, caption, cancel);
+                height == 0 ? settings.Height : Math.Min(height, settings.Height), selected, force, caption, cancel, subtitleOffsetMs);
             var session = new Session(owner, auth.ActorName, rootId, path, file, plan, settings.Engine);
             if (!Current(store, request, session) || settings != _settings)
             {
                 return Results.StatusCode(409);
             }
             _sessions[session.Id] = session;
-            return Results.Ok(new { session.Id, plan.Mode, plan.Height, plan.Audio, subtitle = caption?.Id ?? "", duration = plan.Points[^1] });
+            return Results.Ok(new { session.Id, plan.Mode, plan.Height, plan.Audio, subtitle = caption?.Id ?? "", subtitleOffsetMs, duration = plan.Points[^1] });
         }
         catch (Exception ex) when (ex is IOException or JsonException or KeyNotFoundException or
             InvalidOperationException or System.ComponentModel.Win32Exception or UnauthorizedAccessException)
@@ -231,6 +234,10 @@ internal sealed class MediaSessions
             {
                 s.Engine = "cpu";
             }
+            else if (encoder == "h264_nvenc")
+            {
+                s.Engine = "nvenc-only";
+            }
             while (s.Cache.Count >= 3 || s.Bytes + data.Length > 32 * 1024 * 1024)
             {
                 s.Bytes -= s.Cache.Dequeue().Data.Length;
@@ -283,8 +290,8 @@ internal sealed class MediaSessions
         routes.MapGet("/tracks", (HttpRequest req, string rootId, string path) =>
             media.Start(store, req, rootId, path, 0, false, null, null, null, inspect: true));
         routes.MapPost("/start", (HttpRequest req, string rootId, string path, int? height, bool? force, int? audio,
-            string? subtitle, string? revision) =>
-            media.Start(store, req, rootId, path, height ?? 0, force ?? false, audio, subtitle, revision));
+            string? subtitle, string? revision, int? subtitleOffsetMs) =>
+            media.Start(store, req, rootId, path, height ?? 0, force ?? false, audio, subtitle, revision, subtitleOffsetMs ?? 0));
         routes.MapGet("/{id}/index.m3u8", (HttpRequest req, string id) => media.Read(store, req, id, null));
         routes.MapGet("/{id}/{index:int}.ts", (HttpRequest req, string id, int index) => media.Read(store, req, id, index));
         routes.MapDelete("/{id}", (HttpRequest req, string id) =>
@@ -314,6 +321,7 @@ internal sealed class MediaSessions
                     s.Plan.Codec,
                     audio = s.Plan.Audio + 1,
                     subtitle = s.Plan.Subtitle?.Label,
+                    s.Plan.SubtitleOffsetMs,
                     s.Encoder,
                     s.Speed,
                     s.Bytes,

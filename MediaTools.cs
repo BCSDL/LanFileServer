@@ -9,6 +9,10 @@ internal sealed record MediaPlan(string Mode, int Height, int Audio, double[] Po
 {
     internal MediaTrack? Subtitle { get; init; }
     internal byte[]? Captions { get; init; }
+    internal int SubtitleOffsetMs { get; init; }
+    internal int SourceWidth { get; init; }
+    internal int SourceHeight { get; init; }
+    internal bool CudaCandidate { get; init; }
 
     internal string Playlist()
     {
@@ -116,7 +120,7 @@ internal static class MediaTools
     internal static async Task<MediaTracks> Inspect(FileInfo file, CancellationToken cancel)
     {
         byte[] json = await Run("ffprobe", ["-v", "error", .. InputOptions, "-show_entries",
-            "format=duration:stream=codec_type,codec_name,height,pix_fmt:stream_disposition=attached_pic,default:stream_tags=language,title",
+            "format=duration:stream=codec_type,codec_name,width,height,pix_fmt:stream_disposition=attached_pic,default:stream_tags=language,title",
             "-of", "json", "-i", file.FullName],
             262144, 12, cancel);
         using var doc = JsonDocument.Parse(json);
@@ -131,7 +135,7 @@ internal static class MediaTools
     }
 
     internal static async Task<MediaPlan> Plan(string path, MediaTracks tracks, int height, int audio, bool force,
-        MediaTrack? subtitle, CancellationToken cancel)
+        MediaTrack? subtitle, CancellationToken cancel, int subtitleOffsetMs = 0)
     {
         double length = tracks.Length;
         if (tracks.Height > 0 && !force && subtitle == null && tracks.Video == "h264" &&
@@ -148,7 +152,11 @@ internal static class MediaTools
         return new(tracks.Height > 0 ? "video" : "audio", height, tracks.Audio.Length == 0 ? -1 : audio, points, tracks.Video)
         {
             Subtitle = subtitle,
-            Captions = subtitle == null ? null : await ExtractCaptions(path, subtitle, cancel)
+            SubtitleOffsetMs = subtitleOffsetMs,
+            SourceWidth = tracks.Width,
+            SourceHeight = tracks.Height,
+            CudaCandidate = tracks.Height > height && tracks.Yuv420 && tracks.Video is "h264" or "hevc" or "vp9" or "av1",
+            Captions = subtitle == null || subtitle.Bitmap ? null : await ExtractCaptions(path, subtitle, cancel)
         };
     }
 
@@ -189,33 +197,86 @@ internal static class MediaTools
         }
     }
 
+    private static string Seconds(double value) => value.ToString("F6", CultureInfo.InvariantCulture);
+
+    // 第二路仅解码所选图形字幕。预读可找回段首已在显示的图形，不需要解码前面的整段视频。
+    private static void BitmapInput(List<string> args, string path, MediaPlan plan, double time, double duration, string scale)
+    {
+        double seek = Math.Max(0, time - 60);
+        double lead = Math.Max(0, time - seek);
+        double delay = Math.Max(0, -time);
+        args.AddRange(InputOptions);
+        args.AddRange(["-ss", Seconds(seek), "-t", Seconds(lead + duration + 2), "-an", "-vn", "-dn",
+            "-i", path, "-filter_complex_threads", "2", "-filter_complex",
+            $"[0:V:0]setpts=PTS+{Seconds(lead)}/TB[base];" +
+            $"[1:s:{plan.Subtitle!.Index}]setpts=PTS+{Seconds(delay)}/TB,scale={plan.SourceWidth}:{plan.SourceHeight}[sub];" +
+            $"[base][sub]overlay=eof_action=pass:repeatlast=0,setpts=PTS-{Seconds(lead)}/TB,scale={scale},format=yuv420p[out]",
+            "-map", "[out]"]);
+    }
+
     internal static async Task<(byte[] Data, string Encoder)> Segment(string path, MediaPlan plan, int index, string engine, CancellationToken cancel)
     {
         bool encode = plan.Mode == "video";
+        string scale = $"w='min(iw,{plan.Height * 16 / 9})':h='min(ih,{plan.Height})':force_original_aspect_ratio=decrease:force_divisible_by=2";
+        double start = plan.Points[index];
+        double duration = plan.Points[index + 1] - start;
+        double time = start - plan.SubtitleOffsetMs / 1000.0;
+        bool bitmap = plan.Subtitle?.Bitmap == true && time + duration > 0 && time < plan.Points[^1];
         var args = new List<string> { "-nostdin", "-v", "error", "-filter_threads", "2" };
         args.AddRange(InputOptions);
-        args.AddRange(["-ss", plan.Points[index].ToString("F6", CultureInfo.InvariantCulture), "-i", path, "-t",
-            (plan.Points[index + 1] - plan.Points[index]).ToString("F6", CultureInfo.InvariantCulture),
-            "-map", "0:V:0?", "-sn", "-dn", "-map_metadata", "-1"]);
+        args.AddRange(["-ss", Seconds(start), "-i", path]);
+        if (bitmap)
+        {
+            BitmapInput(args, path, plan, time, duration, scale);
+        }
+        else
+        {
+            args.AddRange(["-map", "0:V:0?"]);
+        }
+        args.AddRange(["-t", Seconds(duration), "-sn", "-dn", "-map_metadata", "-1"]);
         if (plan.Audio >= 0)
         {
             args.AddRange(["-map", $"0:a:{plan.Audio}"]);
         }
+        string overlay = "";
         if (encode)
         {
             int rate = plan.Height switch { 480 => 1400, 720 => 3000, _ => 5500 };
             // 字幕使用原片时间轴，叠加后恢复为从零起算的独立分段。
-            string start = plan.Points[index].ToString("F6", CultureInfo.InvariantCulture);
-            string overlay = plan.Captions == null ? "" : $",setpts=PTS+{start}/TB,ass=filename=overlay.ass,setpts=PTS-{start}/TB";
-            args.AddRange(["-vf", $"scale=w='min(iw,{plan.Height * 16 / 9})':h='min(ih,{plan.Height})':force_original_aspect_ratio=decrease:force_divisible_by=2{overlay},format=yuv420p",
-                "-b:v", $"{rate}k", "-maxrate", $"{rate * 2}k", "-bufsize", $"{rate * 2}k", "-threads:v", "3"]);
+            if (plan.Captions != null)
+            {
+                overlay = $",setpts=PTS+({Seconds(time)})/TB,ass=filename=overlay.ass,setpts=PTS-({Seconds(time)})/TB";
+            }
+            args.AddRange(["-b:v", $"{rate}k", "-maxrate", $"{rate * 2}k", "-bufsize", $"{rate * 2}k", "-threads:v", "3"]);
         }
         args.AddRange(["-c:a", plan.Mode == "remux" ? "copy" : "aac", "-b:a", "160k", "-ac", "2", "-ar", "48000",
             "-muxdelay", "0", "-f", "mpegts"]);
         string? work = null;
-        async Task<byte[]> Render(string encoder) => await Run("ffmpeg",
-            [.. args, "-c:v", encoder, .. encoder == "libx264" ? new[] { "-preset", "veryfast" } : Array.Empty<string>(), "pipe:1"],
-            32 * 1024 * 1024, 30, cancel, work);
+        Task<byte[]> Render(string encoder, bool cuda = false)
+        {
+            var options = new List<string>(args);
+            if (encode && !bitmap)
+            {
+                string filter = $"scale={scale}{overlay},format=yuv420p";
+                if (cuda)
+                {
+                    options.InsertRange(0, ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]);
+                    filter = $"scale_cuda={scale}:format=nv12:interp_algo=bilinear";
+                    if (overlay != "")
+                    {
+                        filter += $",hwdownload,format=nv12,format=yuv420p{overlay}";
+                    }
+                }
+                options.AddRange(["-vf", filter]);
+            }
+            options.AddRange(["-c:v", encoder]);
+            if (encoder == "libx264")
+            {
+                options.AddRange(["-preset", "veryfast"]);
+            }
+            options.Add("pipe:1");
+            return Run("ffmpeg", options, 32 * 1024 * 1024, 30, cancel, work);
+        }
         if (!encode)
         {
             return (await Render("copy"), plan.Mode == "remux" ? "copy" : "AAC");
@@ -230,6 +291,17 @@ internal static class MediaTools
             }
             if (engine is not "cpu")
             {
+                if (!bitmap && plan.CudaCandidate && engine is "auto" or "nvidia")
+                {
+                    try
+                    {
+                        return (await Render("h264_nvenc", true), "NVDEC + CUDA + NVENC");
+                    }
+                    catch (IOException)
+                    {
+                        cancel.ThrowIfCancellationRequested();
+                    }
+                }
                 string hardware = engine switch { "intel" => "h264_qsv", "amd" => "h264_amf", _ => "h264_nvenc" };
                 try
                 {

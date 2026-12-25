@@ -7,6 +7,7 @@ internal sealed record MediaTrack(string Id, string Label)
 {
     internal int Index { get; init; }
     internal string Codec { get; init; } = "";
+    internal bool Bitmap => Codec is "hdmv_pgs_subtitle" or "dvd_subtitle" or "dvb_subtitle";
     internal bool Default { get; init; }
     internal FileInfo? Sidecar { get; init; }
 
@@ -28,8 +29,8 @@ internal sealed record MediaTrack(string Id, string Label)
     }
 }
 
-/// <summary>一次探测生成有序轨道表。字幕序号包含跳过的图形轨，和 FFmpeg 的 0:s:N 一致。</summary>
-internal sealed record MediaTracks(double Length, string Video, int Height, bool Yuv420,
+/// <summary>一次探测生成有序轨道表。字幕序号保留未支持的轨道位置，和 FFmpeg 的 0:s:N 一致。</summary>
+internal sealed record MediaTracks(double Length, string Video, int Width, int Height, bool Yuv420,
     MediaTrack[] Audio, MediaTrack[] Subtitles, string Revision)
 {
     internal const int CaptionLimit = 4 * 1024 * 1024;
@@ -40,6 +41,7 @@ internal sealed record MediaTracks(double Length, string Video, int Height, bool
         var subtitles = new List<MediaTrack>();
         int subtitleIndex = 0;
         string video = "";
+        int width = 0;
         int height = 0;
         bool yuv = false;
         foreach (var s in streams.EnumerateArray())
@@ -56,6 +58,7 @@ internal sealed record MediaTracks(double Length, string Video, int Height, bool
             {
                 case "video" when height == 0 && !Flag("attached_pic"):
                     video = codec;
+                    width = s.GetProperty("width").GetInt32();
                     height = s.GetProperty("height").GetInt32();
                     yuv = Value("pix_fmt") == "yuv420p";
                     break;
@@ -69,9 +72,17 @@ internal sealed record MediaTracks(double Length, string Video, int Height, bool
                     break;
                 case "subtitle":
                     int index = subtitleIndex++;
-                    if (subtitles.Count < 32 && codec is "subrip" or "ass" or "ssa" or "mov_text" or "text" or "webvtt")
+                    string? bitmap = codec switch
                     {
-                        subtitles.Add(new($"s{index}", Label(index)) { Index = index, Codec = codec });
+                        "hdmv_pgs_subtitle" => "PGS",
+                        "dvd_subtitle" => "DVD",
+                        "dvb_subtitle" => "DVB",
+                        _ => null
+                    };
+                    if (subtitles.Count < 32 && (bitmap != null || codec is "subrip" or "ass" or "ssa" or "mov_text" or "text" or "webvtt"))
+                    {
+                        string label = bitmap == null ? Label(index) : $"图形 · {Label(index).Replace(codec, bitmap)}";
+                        subtitles.Add(new($"s{index}", label) { Index = index, Codec = codec });
                     }
                     break;
             }
@@ -90,7 +101,7 @@ internal sealed record MediaTracks(double Length, string Video, int Height, bool
         }
         string stamp = $"{file.FullName}:{file.Length}:{file.LastWriteTimeUtc.Ticks}:" +
             string.Join(",", subtitles.Select(t => t.Id));
-        return new(length, video, height, yuv, audio.ToArray(), subtitles.ToArray(), SecurityHelpers.Sha256(stamp)[..32]);
+        return new(length, video, width, height, yuv, audio.ToArray(), subtitles.ToArray(), SecurityHelpers.Sha256(stamp)[..32]);
     }
 
     private static IEnumerable<MediaTrack> FindSidecars(FileInfo file, CancellationToken cancel)
