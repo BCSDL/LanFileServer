@@ -832,6 +832,46 @@ public sealed partial class CoreBehaviorTests
     }
 
     [Fact]
+    public async Task RestrictedAccount_BindsApprovalToDeviceFileAndVersion()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var root = store.AddRoot(new AddRootRequest { Path = temp.Data, Permission = Permissions.ReadWrite });
+        temp.Create("report.txt", "first");
+        await using var app = await StartLoopbackAsync(store);
+        using var admin = LoopbackClient(app);
+        admin.DefaultRequestHeaders.Authorization = new("Bearer", store.AdminToken);
+        async Task<HttpClient> Pair(string id, string role)
+        {
+            var pair = store.CreatePairRequest(new PairRequest { ClientId = id, PairCode = store.CreatePairTicket(TimeSpan.FromMinutes(2)).PairCode });
+            var phone = LoopbackClient(app);
+            phone.DefaultRequestHeaders.Authorization = new("Bearer", store.ApprovePairRequest(pair.RequestId, Permissions.ReadWrite)!.IssuedToken);
+            (await admin.PostAsJsonAsync("/api/admin/clients/" + id, new { account = "staff", role })).EnsureSuccessStatusCode();
+            return phone;
+        }
+        using var first = await Pair("one", "custom");
+        using var second = await Pair("two", "restricted");
+        var query = $"?rootId={root.Id}&path=/report.txt";
+        string url = "/api/download" + query;
+        Assert.Equal(HttpStatusCode.Forbidden, (await first.GetAsync("/api/stream" + query)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await first.GetAsync(url)).StatusCode);
+        using var pending = await first.PostAsync("/api/download-requests" + query, null);
+        Assert.Equal(HttpStatusCode.Accepted, pending.StatusCode);
+        string ticket = pending.Headers.GetValues("X-LFS-Approval").Single();
+        var approve = $"/api/admin/download-requests/{ticket}?allow=true";
+        Assert.Equal(HttpStatusCode.Unauthorized, (await second.PostAsync(approve, null)).StatusCode);
+        (await admin.PostAsync(approve, null)).EnsureSuccessStatusCode();
+        first.DefaultRequestHeaders.Add("X-LFS-Approval", ticket);
+        second.DefaultRequestHeaders.Add("X-LFS-Approval", ticket);
+        Assert.Equal(HttpStatusCode.Forbidden, (await second.GetAsync(url)).StatusCode);
+        Assert.Equal("first", await first.GetStringAsync(url));
+        var batch = new { items = new[] { new { rootId = root.Id, path = "/report.txt" } } };
+        Assert.Equal(HttpStatusCode.Forbidden, (await first.PostAsJsonAsync("/api/download-zip", batch)).StatusCode);
+        File.WriteAllText(Path.Combine(temp.Data, "report.txt"), "second version");
+        Assert.Equal(HttpStatusCode.Forbidden, (await first.GetAsync(url)).StatusCode);
+    }
+
+    [Fact]
     public async Task OperationRights_AreIndependentAndRevocable()
     {
         using var temp = new TransferDirectory();

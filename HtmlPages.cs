@@ -434,8 +434,19 @@ public static class HtmlPages
                     <tbody id="clients"></tbody>
                 </table>
             </div>
+            <div id="review-block" hidden>
+                <h2>待审批下载</h2>
+                <div id="download-reviews"></div>
+            </div>
             <div id="client-root-editor" class="client-root-editor" hidden>
                 <h2 id="client-root-title">目录授权</h2>
+                <div class="row">
+                    <input id="client-account" maxlength="64" placeholder="本地账号（空为独立设备）">
+                    <select id="client-role" aria-label="账号角色">
+                        <option value="custom">按设备授权</option><option value="reader">只读</option>
+                        <option value="restricted">受限：仅列表、下载需审批</option>
+                    </select>
+                </div>
                 <div class="row" id="client-actions"></div>
                 <div class="row">
                     <label><input id="client-all-roots" type="checkbox">允许访问全部共享目录</label>
@@ -653,7 +664,7 @@ document.documentElement.dataset.theme = savedTheme;
 $('theme-mode').value = savedTheme;
 $('token').value = state.token;
 
-const rightNames = { preview:'预览', download:'下载', upload:'上传新文件', createFolder:'创建目录', delete:'删除', renameFile:'文件改名', renameFolder:'目录改名', overwrite:'覆盖原件' };
+const rightNames = { requireApproval:'下载审批', protectScreen:'屏幕保护与水印', preview:'预览', download:'下载', upload:'上传新文件', createFolder:'创建目录', delete:'删除', renameFile:'文件改名', renameFolder:'目录改名', overwrite:'覆盖原件' };
 function confirmWrite(scope, rights) {
     const actions = Object.keys(rightNames).filter(k => !['preview','download'].includes(k) && (!rights || rights[k]));
     return !actions.length || confirm('高风险：授予读写权限\n' + scope + '\n在授权目录内，允许的操作可能包括：' +
@@ -859,7 +870,7 @@ async function loadConfig(options = {}) {
     loadStorage();
 
     if (options.refreshActivity) {
-        await Promise.all([loadTempShares(), loadLogs(), loadPairRequests(), loadTransfers()]);
+        await Promise.all([loadTempShares(), loadLogs(), loadReviews(), loadPairRequests(), loadTransfers()]);
     }
 }
 
@@ -959,7 +970,7 @@ function renderClients() {
         const tr = document.createElement('tr');
         const assignedCount = (c.rootPermissions || []).length;
         const scopeText = c.restrictToAssignedRoots ? `${assignedCount} 个` : '全部';
-        tr.innerHTML = `<td>${escapeHtml(c.clientName)}<br><span class="muted">${escapeHtml(c.clientId)}<br>凭据至 ${fmtTime(c.tokenExpiresAt)}</span></td><td><select class="table-select" data-client-permission><option value="readonly">只读</option><option value="readwrite">读写</option></select></td><td>${scopeText}</td><td>${c.enabled ? '启用' : '禁用'}</td><td><div class="client-actions"><button data-roots>目录权限</button><button data-extend>延长凭据</button><button data-id="${escapeHtml(c.clientId)}">${c.enabled ? '禁用' : '启用'}</button><button class="danger" data-del="${escapeHtml(c.clientId)}">撤销</button></div></td>`;
+        tr.innerHTML = `<td>${escapeHtml(c.clientName)}<br>${escapeHtml(c.account || '')} · ${escapeHtml(({custom:'按设备',reader:'只读',restricted:'受限'})[c.role] || '按设备')}<br><span class="muted">${escapeHtml(c.clientId)}<br>凭据至 ${fmtTime(c.tokenExpiresAt)}</span></td><td><select class="table-select" data-client-permission><option value="readonly">只读</option><option value="readwrite">读写</option></select></td><td>${scopeText}</td><td>${c.enabled ? '启用' : '禁用'}</td><td><div class="client-actions"><button data-roots>目录权限</button><button data-extend>延长凭据</button><button data-id="${escapeHtml(c.clientId)}">${c.enabled ? '禁用' : '启用'}</button><button class="danger" data-del="${escapeHtml(c.clientId)}">撤销</button></div></td>`;
         const permissionSelect = tr.querySelector('[data-client-permission]');
         permissionSelect.value = c.permission === 'readwrite' || c.permission === 'admin' ? 'readwrite' : 'readonly';
         permissionSelect.onchange = async () => {
@@ -995,6 +1006,8 @@ function editClientRootAccess(clientId) {
 function renderClientRootEditor(client) {
     $('client-root-editor').hidden = false;
     $('client-root-title').textContent = `目录授权：${client.clientName}`;
+    $('client-account').value = client.account || '';
+    $('client-role').value = client.role || 'custom';
     $('client-actions').replaceChildren();
     for (const [key, name] of Object.entries(rightNames)) {
         const label = document.createElement('label');
@@ -1265,6 +1278,36 @@ function updateSelection() {
     for (const tr of document.querySelectorAll('#files tr[data-key]')) tr.classList.toggle('selected', state.selected.has(tr.dataset.key));
 }
 
+async function loadReviews() {
+    if (!state.token) return;
+    const rows = await api('/api/admin/download-requests', { headers: headers() });
+    $('review-block').hidden = !rows.length;
+    $('download-reviews').replaceChildren();
+    for (const row of rows) {
+        const el = document.createElement('div');
+        el.className = 'row';
+        const root = state.config?.sharedRoots?.find(r => r.id === row.rootId);
+        const label = document.createElement('span');
+        label.textContent = row.clientName + ' (' + row.clientId + ') · ' + (root?.name || row.rootId) + ' : ' + row.path + ' · ' + fmtTime(row.expires);
+        label.style.overflowWrap = 'anywhere';
+        el.append(label);
+        for (const allow of [true, false]) {
+            const btn = document.createElement('button');
+            btn.className = allow ? 'primary' : 'danger';
+            btn.textContent = allow ? '批准下载' : '拒绝';
+            btn.onclick = async () => {
+                try {
+                    await api('/api/admin/download-requests/' + encodeURIComponent(row.id) + '?allow=' + allow,
+                              { method:'POST', headers:headers() });
+                    await loadReviews();
+                } catch (e) { status(e.message, false); }
+            };
+            el.append(btn);
+        }
+        $('download-reviews').append(el);
+    }
+}
+
 async function loadPairRequests() {
     if (!state.token) return;
     const rows = await api('/api/admin/pairing/requests', { headers: headers() });
@@ -1362,7 +1405,11 @@ async function saveClientRootAccess() {
     const rights = Object.fromEntries(Array.from($('client-actions').querySelectorAll('input'), el => [el.dataset.right, el.checked]));
     if ((client.permission !== 'readonly' || rights.delete || rights.overwrite || rights.renameFile || rights.renameFolder) &&
         !confirmWrite(client.clientName, rights)) return;
-    await updateClient(clientId, { restrictToAssignedRoots, rootPermissions, rights });
+    const account = $('client-account').value.trim(), role = $('client-role').value;
+    const linked = state.config.clients.filter(c => account && c.clientId !== clientId && c.account?.toLowerCase() === account.toLowerCase());
+    if (linked.some(c => c.role !== role) && !confirm('同账号的所有设备将一起切换角色，可能改变读写和审批权限。继续？')) return;
+    if (rights.requireApproval && rights.preview && role !== 'restricted' && !confirm('原文件预览也会传输文件内容。严格控制请关闭预览。继续？')) return;
+    await updateClient(clientId, { account, role, restrictToAssignedRoots, rootPermissions, rights });
     closeClientRootEditor();
     status('客户端目录授权已保存。');
 }
@@ -1654,6 +1701,7 @@ $('make-pair').onclick = async () => {
     } catch (e) { status(e.message, false); }
 };
 
+setInterval(() => { if (!document.hidden) loadReviews().catch(() => {}); }, 5000);
 setInterval(() => loadPairRequests().catch(() => {}), 10000);
 if (state.token) loadConfig({ refreshActivity: true }).then(() => refreshFileManager('/').catch(() => {})).catch(e => status(e.message, false));
 </script>

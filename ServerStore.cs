@@ -10,6 +10,7 @@ public sealed class ServerStore
 {
     private const int DefaultTempShareTtlMinutes = 10;
 
+    internal DownloadApprovals Approvals { get; } = new();
     private readonly object _sync = new();
     private readonly JsonSerializerOptions _jsonOptions = new()
     {
@@ -45,6 +46,7 @@ public sealed class ServerStore
 
     private void InterruptReads(string? clientId = null, string? rootId = null)
     {
+        Approvals.Revoke(clientId, rootId);
         foreach (var read in _activeReads.Values.ToArray())
         {
             if ((clientId == null || read.Client.Equals(clientId, StringComparison.OrdinalIgnoreCase)) &&
@@ -247,7 +249,7 @@ public sealed class ServerStore
             {
                 IsAuthenticated = true,
                 ActorId = client.ClientId,
-                ActorName = client.ClientName,
+                ActorName = client.Account.Length == 0 ? client.ClientName : $"{client.Account} / {client.ClientName}",
                 Permission = Permissions.Normalize(client.Permission),
                 Client = client
             };
@@ -724,7 +726,8 @@ public sealed class ServerStore
             else
             {
                 existing.ClientName = pending.ClientName;
-                existing.Rights = new();
+                // 重新配对只轮换凭据，不放宽已设置的限制。
+                existing.Rights = existing.Rights with { Delete = false, RenameFile = false, RenameFolder = false, Overwrite = false };
                 InterruptReads(clientId: existing.ClientId);
                 existing.Permission = normalizedPermission;
                 existing.TokenHash = SecurityHelpers.Sha256(token);
@@ -796,6 +799,20 @@ public sealed class ServerStore
                 client.Enabled = request.Enabled.Value;
             }
 
+            if (request.Account != null && request.Role != null)
+            {
+                client.Account = request.Account.Trim();
+                client.Role = request.Role;
+                InterruptReads(clientId: clientId);
+                if (client.Account.Length != 0)
+                {
+                    foreach (var peer in _config.Clients.Where(c => c.Account.Equals(client.Account, StringComparison.OrdinalIgnoreCase) && c.Role != client.Role))
+                    {
+                        peer.Role = client.Role;
+                        InterruptReads(clientId: peer.ClientId);
+                    }
+                }
+            }
             if (request.Rights != null)
             {
                 client.Rights = request.Rights;

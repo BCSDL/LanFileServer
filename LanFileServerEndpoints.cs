@@ -118,7 +118,7 @@ public static class LanFileServerEndpoints
             return Results.Ok(new
             {
                 scheme = "lan-file-access",
-                serverVersion = "3.0.0-p1",
+                serverVersion = "3.0.0-p2",
                 capabilities = new { thumbnails = false, validatedRanges = true, downloadMetadata = true, downloadVerification = true, resumableUploads = true, directoryUploads = true, transferHistory = true, mediaHls = false, mediaTracks = false },
                 version = config.Version,
                 deviceId = config.ServerId,
@@ -176,6 +176,8 @@ public static class LanFileServerEndpoints
                     x.Permission,
                     x.Enabled,
                     x.Rights,
+                    x.Account,
+                    x.Role,
                     x.RestrictToAssignedRoots,
                     x.RootPermissions,
                     x.CreatedAt,
@@ -367,6 +369,8 @@ public static class LanFileServerEndpoints
                     client.Permission,
                     client.Enabled,
                     client.Rights,
+                    client.Account,
+                    client.Role,
                     client.RestrictToAssignedRoots,
                     client.RootPermissions,
                     client.CreatedAt,
@@ -385,14 +389,27 @@ public static class LanFileServerEndpoints
                 return Results.Unauthorized();
             }
 
+            if ((update.Account == null) != (update.Role == null) ||
+                update.Role is not (null or "custom" or "reader" or "restricted") ||
+                update.Account is { } name && (name.Length > 64 || name.Any(char.IsControl)))
+            {
+                return Results.BadRequest("账号或角色无效");
+            }
             var client = store.UpdateClient(clientId, update);
             if (client == null)
             {
                 return Results.NotFound("客户端不存在");
             }
 
-            store.AddLog(request, auth, "client-grant", clientId, JsonSerializer.Serialize(new { client.Enabled, client.Permission, client.Rights, client.RestrictToAssignedRoots, client.RootPermissions }));
+            store.AddLog(request, auth, "client-grant", clientId, JsonSerializer.Serialize(new { client.Account, client.Role, client.Enabled, client.Permission, client.Rights, client.RestrictToAssignedRoots, client.RootPermissions }));
             PublishClientChanged(eventHub, "updated", client);
+            if (update.Role != null && client.Account.Length > 0)
+            {
+                foreach (var peer in store.Clients().Where(c => c.ClientId != clientId && c.Account.Equals(client.Account, StringComparison.OrdinalIgnoreCase)))
+                {
+                    PublishClientChanged(eventHub, "updated", peer);
+                }
+            }
             return Results.Ok(new { client.ClientId, client.Permission, client.Rights, client.Enabled, client.RestrictToAssignedRoots, client.RootPermissions });
         });
 
@@ -591,6 +608,11 @@ public static class LanFileServerEndpoints
         }
         string physical = root.PhysicalPath;
         string full = FileAccessHelpers.SafePath(physical, path);
+        if (AccessPolicy.Effective(auth, root).RequireApproval &&
+            store.Approvals.Find(request, auth, root, path, full)?.State != "approved")
+        {
+            return WriteAccessDenied(auth);
+        }
         IResult Finish(int code, string result)
         {
             store.AddLog(request, auth, "download-verify", $"{root.Id}:{path}", result);
@@ -634,6 +656,11 @@ public static class LanFileServerEndpoints
                 return Finish(412, "changed");
             }
 
+            if (matches && AccessPolicy.Effective(fresh, current).RequireApproval &&
+                store.Approvals.Find(request, fresh, current, path, full, consume: true)?.State != "approved")
+            {
+                return Finish(403, "approval-expired");
+            }
             return matches ? Finish(204, "ok") : Finish(422, "mismatch");
         }
         catch (OperationCanceledException) when (!aborted.IsCancellationRequested)
@@ -652,6 +679,54 @@ public static class LanFileServerEndpoints
 
     private static void MapFileEndpoints(WebApplication app, ServerStore store, ServerEventHub eventHub)
     {
+        app.MapGet("/api/admin/download-requests", (HttpRequest request) =>
+            store.Authenticate(request).IsAdmin ? Results.Ok(store.Approvals.Pending()) : Results.Unauthorized());
+
+        app.MapPost("/api/admin/download-requests/{id:guid}", (HttpRequest request, Guid id, bool allow) =>
+        {
+            var auth = store.Authenticate(request);
+            if (!auth.IsAdmin)
+            {
+                return Results.Unauthorized();
+            }
+            var row = store.Approvals.Decide(id, allow);
+            if (row == null)
+            {
+                return Results.NotFound();
+            }
+            store.AddLog(request, auth, "download-review", $"{row.ClientId}:{row.RootId}:{row.Path}", row.State);
+            return Results.NoContent();
+        });
+
+        app.MapPost("/api/download-requests", (HttpRequest request, string rootId, string path) =>
+        {
+            var auth = store.Authenticate(request);
+            var root = store.FindRoot(rootId);
+            if (root == null || AccessPolicy.Effective(auth, root) is not { Download: true, RequireApproval: true } ||
+                !EnsureRootAllowed(root, out _))
+            {
+                return WriteAccessDenied(auth);
+            }
+            var full = FileAccessHelpers.SafePath(root.PhysicalPath, path);
+            if (!File.Exists(full))
+            {
+                return Results.NotFound();
+            }
+            request.HttpContext.Response.Headers.CacheControl = "no-store";
+            bool fresh = !request.Headers.ContainsKey(DownloadApprovals.Header);
+            var row = fresh ? store.Approvals.Request(auth, root, path, full) : store.Approvals.Find(request, auth, root, path, full);
+            if (row == null)
+            {
+                return Results.StatusCode(fresh ? 429 : 410);
+            }
+            if (fresh)
+            {
+                store.AddLog(request, auth, "download-request", $"{root.Id}:{path}", "pending");
+            }
+            request.HttpContext.Response.Headers[DownloadApprovals.Header] = row.Id.ToString();
+            return Results.StatusCode(row.State switch { "approved" => 204, "pending" => 202, _ => 403 });
+        });
+
         app.MapPost("/api/files/directories", (HttpRequest request, DirectoryUpload input) =>
             EnsureUploadDirectory(store, eventHub, request, input)).RequireRateLimiting(DeploymentSecurity.TransferRatePolicy);
 
@@ -767,6 +842,11 @@ public static class LanFileServerEndpoints
                 return Track(Results.NotFound("文件不存在"));
             }
 
+            if (AccessPolicy.Effective(auth, root).RequireApproval &&
+                store.Approvals.Find(request, auth, root, path!, fullPath)?.State != "approved")
+            {
+                return Track(WriteAccessDenied(auth));
+            }
             // 续传预检与 GET 使用相同的授权和版本校验，但不重复计入下载记录。
             if (!HttpMethods.IsHead(request.Method))
             {
@@ -1285,7 +1365,7 @@ public static class LanFileServerEndpoints
                 {
                     return Track(Results.BadRequest("共享路径已不存在，请刷新后重试"));
                 }
-                if (!AccessPolicy.Effective(auth, root).Download)
+                if (AccessPolicy.Effective(auth, root) is not { Download: true, RequireApproval: false })
                 {
                     return Track(WriteAccessDenied(auth));
                 }

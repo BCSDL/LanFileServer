@@ -114,6 +114,7 @@ try {
         "appsettings.Development.json",
         "appsettings.json",
         "AccessPolicy.cs",
+        "DownloadApprovals.cs",
         "AppPaths.cs",
         "AuditLogStore.cs",
         "CertificateHelpers.cs",

@@ -266,6 +266,11 @@ public sealed class SharedRoot
 /// <summary>A paired client device with its stored token hash and permission level.</summary>
 public sealed class AuthorizedClient
 {
+    /// <summary>本地账号绑定；同一账号的设备共用角色，但各自独立配对。</summary>
+    public string Account { get; set; } = "";
+    /// <summary>同账号共用的访问角色。</summary>
+    public string Role { get; set; } = "custom";
+
     /// <summary>Stable client/device identifier.</summary>
     public string ClientId { get; set; } = "";
 
@@ -674,6 +679,11 @@ public sealed class PairDecisionRequest
 /// <summary>Request body for updating a paired client's permission or enabled state.</summary>
 public sealed class ClientPermissionRequest
 {
+    /// <summary>可选的设备归属账号。</summary>
+    public string? Account { get; set; }
+    /// <summary>指定账号的角色上限。</summary>
+    public string? Role { get; set; }
+
     /// <summary>省略时保留已有的操作授权。</summary>
     public FileRights? Rights { get; set; }
 

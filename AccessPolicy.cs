@@ -3,7 +3,7 @@ namespace LanFileServer;
 /// <summary>客户端可执行的文件操作。写入操作还必须通过共享目录和设备写权限判断。</summary>
 public sealed record FileRights(bool Preview = true, bool Download = true, bool Upload = true,
     bool CreateFolder = true, bool Delete = false, bool RenameFile = false, bool RenameFolder = false,
-    bool Overwrite = false);
+    bool Overwrite = false, bool RequireApproval = false, bool ProtectScreen = false, string Watermark = "");
 
 /// <summary>
 /// 统一计算管理员和客户端对共享目录的有效权限，并过滤客户端可见的实时事件。
@@ -25,7 +25,20 @@ public static class AccessPolicy
             return Full;
         }
         var rights = auth.Client?.Rights ?? None;
-        return CanWrite(auth, root) ? rights : None with { Preview = rights.Preview, Download = rights.Download };
+        if (auth.Client is not { } client)
+        {
+            return None;
+        }
+        bool strict = client.Role == "restricted";
+        bool protectedView = strict || rights.ProtectScreen;
+        var effective = CanWrite(auth, root) ? rights : None with { Preview = rights.Preview, Download = rights.Download };
+        return effective with
+        {
+            Preview = effective.Preview && !strict,
+            RequireApproval = strict || rights.RequireApproval,
+            ProtectScreen = protectedView,
+            Watermark = protectedView ? (client.Account.Length > 0 ? client.Account : client.ClientName) : ""
+        };
     }
 
     /// <summary>返回对指定共享目录的有效权限；null 表示完全不可见。</summary>
@@ -58,7 +71,11 @@ public static class AccessPolicy
             }
         }
 
-        bool canWrite = Permissions.CanWrite(auth.Permission) &&
+        if (client.Role is not ("custom" or "reader" or "restricted"))
+        {
+            return null;
+        }
+        bool canWrite = client.Role == "custom" && Permissions.CanWrite(auth.Permission) &&
             Permissions.CanWrite(root.Permission) &&
             (rootGrant == null || Permissions.CanWrite(rootGrant.Permission));
         return canWrite ? Permissions.ReadWrite : Permissions.ReadOnly;
