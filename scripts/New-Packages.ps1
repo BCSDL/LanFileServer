@@ -135,6 +135,7 @@ try {
         "LanFileServerEndpoints.cs",
         "LanFileServerStartup.cs",
         "LocalSecretProtector.cs",
+        "ManualPairing.cs",
         "Models.cs",
         "PreviewHelpers.cs",
         "Program.cs",
@@ -184,6 +185,7 @@ try {
     Copy-RequiredItem (Join-Path $repoRoot "LanFileServer.Tests\CoreBehaviorTests.cs") $testStage
     Copy-RequiredItem (Join-Path $repoRoot "LanFileServer.Tests\TransferTests.cs") $testStage
     Copy-RequiredItem (Join-Path $repoRoot "LanFileServer.Tests\MediaTests.cs") $testStage
+    Copy-RequiredItem (Join-Path $repoRoot "LanFileServer.Tests\ManualPairingTests.cs") $testStage
 
     Compress-Archive -Path (Join-Path $devStage "*") -DestinationPath $DevZip -Force
 
@@ -204,7 +206,7 @@ try {
         if (-not ($devEntries -contains "scripts/New-Packages.ps1")) {
             throw "Development package is missing scripts/New-Packages.ps1"
         }
-        foreach ($requiredSource in $devRootFiles + $portableFiles + @("LanFileServer.Tests/TransferTests.cs", "LanFileServer.Tests/MediaTests.cs", "LanFileServer.Tests/CoreBehaviorTests.cs", "docs/MEDIA.md", "docs/PUBLIC_DEPLOYMENT.md", "docs/PORTABLE_SERVER.md", ".github/workflows/ci.yml")) {
+        foreach ($requiredSource in $devRootFiles + $portableFiles + @("LanFileServer.Tests/ManualPairingTests.cs", "LanFileServer.Tests/TransferTests.cs", "LanFileServer.Tests/MediaTests.cs", "LanFileServer.Tests/CoreBehaviorTests.cs", "docs/MEDIA.md", "docs/PUBLIC_DEPLOYMENT.md", "docs/PORTABLE_SERVER.md", ".github/workflows/ci.yml")) {
             if (-not ($devEntries -contains $requiredSource)) {
                 throw "Development package is missing $requiredSource"
             }

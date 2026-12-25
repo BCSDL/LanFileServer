@@ -6,7 +6,7 @@ namespace LanFileServer;
 /// <summary>
 /// Thread-safe store for device configuration, client authorization, pairing state, temp shares, and access logs.
 /// </summary>
-public sealed class ServerStore
+public sealed partial class ServerStore
 {
     private const int DefaultTempShareTtlMinutes = 10;
 
@@ -590,15 +590,17 @@ public sealed class ServerStore
         var ticket = new PairTicket
         {
             TicketId = SecurityHelpers.NewId("pair", 6),
-            PairCode = _config.NetworkSecurity.DeploymentMode == DeploymentModes.Lan
-                ? SecurityHelpers.NewPairCode()
-                : SecurityHelpers.NewToken(18),
+            PairCode = SecurityHelpers.NewToken(18),
             CreatedAt = DateTime.UtcNow,
             ExpiresAt = DateTime.UtcNow.Add(ttl)
         };
 
         lock (_sync)
         {
+            if (SupportsManualPairing())
+            {
+                ticket.Manual = new ManualPairing();
+            }
             _pairTickets.RemoveAll(x => string.IsNullOrWhiteSpace(x.ClaimedRequestId));
             _pairTickets.Add(ticket);
         }
@@ -622,7 +624,8 @@ public sealed class ServerStore
         lock (_sync)
         {
             var ticket = _pairTickets.FirstOrDefault(x =>
-                string.Equals(x.PairCode, pairCode, StringComparison.Ordinal) &&
+                (SecurityHelpers.FixedTimeEquals(x.PairCode, pairCode) ||
+                 (SupportsManualPairing() && x.Manual?.Accepts(pairCode) == true)) &&
                 x.ExpiresAt > DateTime.UtcNow);
 
             if (ticket == null)
@@ -655,6 +658,7 @@ public sealed class ServerStore
                 ExpiresAt = ticket.ExpiresAt
             };
 
+            ticket.Manual = null;
             ticket.ClaimedRequestId = pending.RequestId;
             ticket.ClaimedClientId = pending.ClientId;
             ticket.ClaimedAt = DateTime.UtcNow;

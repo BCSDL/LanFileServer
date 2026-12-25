@@ -1435,11 +1435,26 @@ public static class LanFileServerEndpoints
             {
                 ticket.TicketId,
                 ticket.PairCode,
+                manualCode = ticket.Manual?.Code,
                 ticket.ExpiresAt,
                 payload,
                 qrDataUrl = QrCodeHelpers.ToDataUrl(text)
             });
         });
+
+        app.MapGet("/api/pair/manual/info", (HttpRequest request) =>
+            ManualPairing.Exchange(request, store.ManualInfo))
+            .RequireRateLimiting(DeploymentSecurity.PairingRatePolicy);
+
+        app.MapPost("/api/pair/manual/start", (HttpRequest request, ManualHello hello) =>
+            ManualPairing.Exchange(request, () => store.ManualStart(hello)))
+            .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(2048))
+            .RequireRateLimiting(DeploymentSecurity.PairingRatePolicy);
+
+        app.MapPost("/api/pair/manual/finish", (HttpRequest request, ManualProof proof) =>
+            ManualPairing.Exchange(request, () => store.ManualFinish(proof)))
+            .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(2048))
+            .RequireRateLimiting(DeploymentSecurity.PairingRatePolicy);
 
         app.MapPost("/api/pair/request", (HttpRequest request, PairRequest pairRequest) =>
         {

@@ -1696,7 +1696,9 @@ $('make-pair').onclick = async () => {
         $('pair-qr').src = r.qrDataUrl;
         $('pair-qr').hidden = false;
         $('open-pair-qr').hidden = false;
-        $('pair-code').textContent = `配对码：${r.pairCode}，有效至 ${fmtTime(r.expiresAt)}`;
+        const label = r.manualCode ? '手动配对码（App 3.1+）' : '配对码';
+        const addresses = r.manualCode ? [r.payload.host, ...r.payload.pairingHosts].map(host => host + ':' + r.payload.https.port).join('  /  ') : '';
+        $('pair-code').textContent = `${label}：${r.manualCode || r.pairCode}，有效至 ${fmtTime(r.expiresAt)}  ${addresses}`;
         status('配对二维码已生成。');
     } catch (e) { status(e.message, false); }
 };

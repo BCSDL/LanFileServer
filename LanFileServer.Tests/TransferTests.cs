@@ -246,6 +246,9 @@ public sealed partial class CoreBehaviorTests
             Assert.Empty(NetworkHelpers.PairingAddresses(store, settings, "127.0.0.1"));
             var device = await http.GetFromJsonAsync<System.Text.Json.JsonElement>("/api/device");
             Assert.False(device.TryGetProperty("pairingHosts", out _));
+            Assert.Equal(ticket.GetProperty("pairCode").GetString(), payload.GetProperty("pairCode").GetString());
+            Assert.Matches("^[0-9]{8}$", ticket.GetProperty("manualCode").GetString());
+            Assert.False(payload.TryGetProperty("manualCode", out _));
             fingerprint = ticket.GetProperty("payload").GetProperty("certificateFingerprint").GetString()!;
             Assert.Equal(64, fingerprint.Length);
             http.DefaultRequestHeaders.Authorization = null;

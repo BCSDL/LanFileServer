@@ -324,6 +324,9 @@ public sealed class PairTicket
     /// <summary>Stable pairing ticket identifier.</summary>
     public string TicketId { get; set; } = "";
 
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal ManualPairing? Manual { get; set; }
+
     /// <summary>Short code encoded in the pairing QR code.</summary>
     public string PairCode { get; set; } = "";
 
