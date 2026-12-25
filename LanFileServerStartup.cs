@@ -36,6 +36,7 @@ public static class LanFileServerStartup
             builder.Services.AddHostedService<DiscoveryBroadcastService>();
         }
         builder.Services.AddHostedService<SharedRootWatcherService>();
+        builder.Services.AddHostedService<VersionWorker>();
         builder.Services.AddDeploymentSecurity(store);
         builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(options =>
             options.MultipartBodyLengthLimit = store.NetworkSecuritySnapshot().MaxUploadBytes);

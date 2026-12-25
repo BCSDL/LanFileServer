@@ -1159,6 +1159,7 @@ public sealed partial class ServerStore
             var config = JsonSerializer.Deserialize<ServerConfig>(json, _jsonOptions);
             if (config != null)
             {
+                config.Updates ??= new();
                 bool containsLegacySecrets = !string.IsNullOrWhiteSpace(config.AdminToken) ||
                     !string.IsNullOrEmpty(config.NetworkSecurity?.PfxPassword);
                 EnsureConfig(config);

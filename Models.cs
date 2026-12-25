@@ -53,6 +53,9 @@ public sealed class ServerConfig
     /// <summary>新建临时分享时使用的默认取件标题，不改变已有分享或文件名。</summary>
     public string DefaultPickupTitle { get; set; } = TempShare.DefaultTitle;
 
+    /// <summary>服务端更新渠道及最近一次检查结果。未启用时不进行自动联网检查。</summary>
+    public VersionPreferences Updates { get; set; } = new();
+
     /// <summary>旧版明文管理员 token，仅用于自动迁移，写盘前会被清空。</summary>
     public string AdminToken { get; set; } = "";
 

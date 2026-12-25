@@ -138,6 +138,35 @@ public static class LanFileServerEndpoints
 
     private static void MapAdminEndpoints(WebApplication app, ServerStore store, ServerEventHub eventHub)
     {
+        app.MapGet("/api/admin/updates", (HttpRequest request) =>
+        {
+            if (!store.Authenticate(request).IsAdmin)
+            {
+                return Results.Unauthorized();
+            }
+            return Results.Ok(store.UpdatePreferences().Summary());
+        });
+
+        app.MapPost("/api/admin/updates", (HttpRequest request, UpdateChoice input) =>
+        {
+            if (!store.Authenticate(request).IsAdmin)
+            {
+                return Results.Unauthorized();
+            }
+            var updated = store.SetUpdates(input);
+            return updated == null ? Results.BadRequest("请核对 HTTPS 清单地址或刷新版本信息。") : Results.Ok(updated.Summary());
+        });
+
+        app.MapPost("/api/admin/updates/check", async (HttpRequest request, bool manual, CancellationToken ct) =>
+        {
+            if (!store.Authenticate(request).IsAdmin)
+            {
+                return Results.Unauthorized();
+            }
+            var result = await store.CheckVersionAsync(manual, ct);
+            return Results.Ok(result.Summary());
+        });
+
         app.MapGet("/api/admin/config", (HttpRequest request) =>
         {
             var auth = store.Authenticate(request);
@@ -157,6 +186,7 @@ public static class LanFileServerEndpoints
                 config.ServerId,
                 config.ServerName,
                 config.DefaultPickupTitle,
+                updates = config.Updates.Summary(),
                 config.Port,
                 host,
                 configPath = store.ConfigPath,

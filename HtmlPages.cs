@@ -118,7 +118,7 @@ public static class HtmlPages
         <p class="muted">截止 {{share.ExpiresAt.ToLocalTime():yyyy-MM-dd HH:mm:ss}} · 每个 ZIP 计 1 次</p>
         <form method="post" action="/share/{{Uri.EscapeDataString(share.Id)}}/download-selected?key={{Uri.EscapeDataString(share.Key)}}">
         <div class="actions">
-            <label class="select-all"><input id="select-all" type="checkbox" checked>全选</label>
+            <label class="select-all"><input id="select-all" type="checkbox" aria-label="选择本页全部文件" checked>全选</label>
             <button id="download-selected" type="button">直接下载所选</button>
             <button id="zip-selected" type="submit" hidden>打包所选 ZIP</button>
             {{downloadAll}}
@@ -266,9 +266,10 @@ public static class HtmlPages
         .pair-qr { width: min(520px, 100%); height: auto; aspect-ratio: 1; padding: 12px; }
         .qr-action-row { margin-top: 8px; }
         .two-col { display: grid; grid-template-columns: 260px 1fr; gap: 12px; align-items: start; }
-        .pairing-layout { grid-template-columns: 1fr; }
+        .pairing-layout { grid-template-columns: minmax(300px, 0.95fr) minmax(450px, 1.05fr); }
         .pair-requests-wrap { overflow: visible; }
-        .pair-requests-wrap table { table-layout: fixed; }
+        .pair-requests-wrap table { table-layout: auto; }
+        .pair-requests-wrap :is(th,td):not(:first-child) { width: 1% !important; white-space: nowrap; }
         .pair-requests-wrap th:first-child, .pair-requests-wrap td:first-child { word-break: normal; overflow-wrap: anywhere; }
         .pair-requests-wrap th:nth-child(2), .pair-requests-wrap td:nth-child(2) { width: 96px; word-break: normal; }
         .pair-requests-wrap th:nth-child(3), .pair-requests-wrap td:nth-child(3) { width: 168px; }
@@ -280,10 +281,10 @@ public static class HtmlPages
         .pager { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; color: var(--muted); }
         .drop-zone { border: 1px dashed var(--drop-line); border-radius: 8px; padding: 10px 12px; color: var(--muted); background: var(--drop-bg); cursor: pointer; }
         .drop-zone.dragging { border-color: var(--accent); background: var(--soft); color: var(--accent); }
-        #share-result { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; max-height: 150px; overflow: auto; }
+        #share-result:not(:empty) { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; margin-bottom: 16px; overflow-wrap: anywhere; }
         #share-result p { margin: 0; max-width: 100%; }
-        #share-result .qr { width: 118px; height: 118px; padding: 4px; }
-        .share-table-wrap { max-height: 310px; overflow: auto; }
+        #share-result .qr { order: -1; width: min(300px, 100%); height: auto; aspect-ratio: 1; }
+        .share-table-wrap { overflow: auto; }
         .compact-table th, .compact-table td { padding: 6px 8px; }
         .share-title, .share-path { display: block; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; word-break: normal; }
         #temp-shares .pickup-state { display:inline-block; font-size:12px; margin:3px 0; border-inline-start:3px solid currentColor; padding-inline-start:6px; }
@@ -299,7 +300,7 @@ public static class HtmlPages
         .modal-body img { display: block; max-width: 100%; max-height: 72vh; margin: 0 auto; object-fit: contain; background: var(--qr-bg); }
         .modal-body iframe { width: 100%; height: 72vh; border: 0; background: var(--qr-bg); }
         .modal-body pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: Consolas, "Cascadia Mono", monospace; font-size: 13px; line-height: 1.55; }
-        .access-grid { grid-template-columns: minmax(430px, 0.9fr) minmax(620px, 1.1fr); }
+        .access-grid { grid-template-columns: minmax(0, 1fr); }
         .table-select { width: 100%; min-width: 0; }
         .client-actions { display: flex; gap: 5px; flex-wrap: wrap; }
         .client-root-editor { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
@@ -336,31 +337,100 @@ public static class HtmlPages
         .field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
         .field label { color: var(--muted); font-size: 13px; }
         .field input, .field select, .field textarea { width: 100%; min-width: 0; }
-        .field textarea { min-height: 76px; resize: vertical; }
+        .field textarea { min-height: 76px; resize: vertical; font: inherit; border-radius: 6px; border: 1px solid var(--line); background: var(--control); color: var(--text); padding: 8px; }
         .security-checks { display: flex; flex-wrap: wrap; gap: 16px; margin: 12px 0; }
         .security-checks label { display: inline-flex; align-items: center; gap: 7px; }
         .config-preview { max-height: 360px; overflow: auto; padding: 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--input); white-space: pre-wrap; word-break: break-word; }
-        @media (max-width: 1120px) { .access-grid { grid-template-columns: minmax(0, 1fr); } }
+        header, nav { padding-inline: max(16px, calc((100% - 1208px) / 2)); }
+        header h1 { overflow-wrap: anywhere; }
+        header h1 span { font-size: 14px; font-weight: 500; margin-left: 8px; }
+        header input, header select { min-width: 0; }
+        #theme-mode { width: 85px; }
+        nav { display: flex; position: sticky; top: 0; z-index: 5; background: var(--panel); border-bottom: 1px solid var(--line); gap: 10px; }
+        nav button { border: 0; border-radius: 0; border-bottom: 3px solid transparent; background: transparent; color: var(--muted); min-height: 46px; font-size: 14px; }
+        nav button[aria-current], nav button[aria-current]:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+        nav span:not(:empty) { font-size: 12px; margin-left: 4px; padding: 2px 5px; color: var(--accent); background: var(--soft); border-radius: 4px; }
+        #status:empty { display: none; }
+        #status, #current-path, #pair-code, #release { overflow-wrap: anywhere; }
+        #status { padding: 8px 12px; border-inline-start: 3px solid currentColor; background: var(--panel); }
+        #review-block { margin-bottom: 18px; }
+        .file-header h2 { margin: 0 6px 0 0; }
+        #file-workspace .name-btn { text-decoration: none; }
+        #file-workspace .name-btn:hover { text-decoration: underline; }
+        .file-header select { min-width: 0; max-width: 100%; }
+        #selection-count { margin-left: auto; }
+        #share-options { margin: 10px 0; }
+        #share-options summary { color:var(--link); cursor:pointer; width: fit-content; }
+        #share-options .row, #release { margin-top: 10px; }
+        .update-controls label { display: flex; align-items: center; }
+        #update-channel, #temp-share-name { flex: 1 1 240px; }
+        #update-enabled { appearance: none; width: 36px; height: 20px; padding: 2px; background: var(--muted); border-radius: 12px; cursor: pointer; }
+        #update-enabled::before { content: ""; display: block; width: 14px; height: 14px; border-radius: 50%; background: white; }
+        #update-enabled:checked { background: #0f766e; }
+        #update-enabled:checked::before { transform: translateX(16px); }
+        .drop-zone { margin-bottom: 10px; }
+        input[type="checkbox"] { accent-color: var(--accent); }
+        tbody tr:hover { background: var(--drop-bg); }
+        button.primary:not(:disabled) { background: #0f766e; border-color: #0f766e; color: white; }
+        button.primary:hover:not(:disabled) { background: #115e59; }
+        #root-select { max-width: min(310px, 100%); }
+        #files .name-btn { overflow-wrap: anywhere; }
+        @media (max-width: 900px) {
+            nav { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0; padding: 0; }
+            nav button { min-height: 38px; padding: 2px; }
+            header .row { width: 100%; }
+            header #theme-mode, header #save-token, #parent, #refresh { flex: none; }
+            header #token { flex: 1 1 80px; }
+            main { padding: 10px; }
+            .panel { padding: 12px; }
+            :is(.row, .pager) button { flex: 0 1 auto; }
+            .file-header #root-select { flex: 1 1 110px; max-width: 100%; }
+            #selection-count { margin-left: 0; }
+            .file-header select:not(#root-select) { flex: 1 1 24%; }
+            #update-enabled { flex: none; }
+            #transfer-filter { max-width: 100%; }
+        }
+        @media (max-width: 720px) {
+            header { padding: 10px; gap: 8px; }
+            .file-header #selection-count { width: 100%; }
+            #file-workspace tr:not(:has([colspan])) > :nth-child(3),
+            #file-workspace tr:not(:has([colspan])) > :nth-child(5) { display: none; }
+            #file-workspace th:nth-child(4) { width: 84px !important; }
+            .pair-requests-wrap :is(thead, td[colspan]) { display: none; }
+            .pair-requests-wrap tr { display: grid; grid-template-columns: minmax(0,1fr) auto; }
+            .pair-requests-wrap tr td:last-child { display: block; grid-column: 1/-1; width: auto !important; white-space: normal; }
+            .pair-requests-wrap tr td:nth-child(2) { width: auto !important; }
+            :is([data-view="access"], [data-view="shares"], [data-view="activity"]) .table-wrap table { min-width: 670px; }
+        }
         @media (max-width: 900px) { .grid, .two-col { grid-template-columns: minmax(0, 1fr); } header { align-items: stretch; } input, select, button { flex: 1 1 130px; min-width: 0; } }
         @media (max-width: 900px) { .security-grid { grid-template-columns: 1fr; } }
     </style>
 </head>
 <body>
 <header>
-    <h1>LanFileServer 管理程序</h1>
+    <h1>LanFileServer <span class="muted" id="workspace-name">管理程序</span></h1>
     <div class="row" style="margin:0">
         <select id="theme-mode" title="主题模式">
             <option value="auto">自动</option>
             <option value="dark">黑夜</option>
             <option value="light">白天</option>
         </select>
-        <input id="token" type="password" placeholder="管理密钥">
+        <input id="token" type="password" placeholder="管理密钥" aria-label="管理密钥">
         <button id="save-token">保存密钥</button>
         <a href="/">首页</a>
     </div>
 </header>
+<nav aria-label="管理功能">
+    <button data-tab="files" aria-current="page">文件管理</button>
+    <button data-tab="access">共享授权<span id="review-count"></span></button>
+    <button data-tab="pair">设备配对<span id="pair-count"></span></button>
+    <button data-tab="shares">临时分享</button>
+    <button data-tab="activity">传输日志<span id="transfer-count"></span></button>
+    <button data-tab="settings">系统设置<span id="update-badge"></span></button>
+</nav>
 <main>
-    <section class="panel">
+    <div class="status" id="status" role="status"></div>
+    <section class="panel" data-view="settings" hidden>
         <h2>设备设置</h2>
         <div class="row">
             <div class="field"><label for="server-name">设备名称</label><input id="server-name"></div>
@@ -368,10 +438,24 @@ public static class HtmlPages
             <button id="save-device" class="primary">保存设备设置</button>
             <span id="device-info" class="muted"></span>
         </div>
-        <div class="status" id="status"></div>
     </section>
 
-    <section class="panel">
+    <section class="panel" data-view="settings" hidden>
+        <div class="row"><h2 style="margin:0">版本更新</h2><span id="server-version" class="muted"></span></div>
+        <div class="row update-controls">
+            <label><input type="checkbox" role="switch" id="update-enabled"> 每天自动检查</label>
+            <input type="url" id="update-channel" aria-label="自定义 HTTPS 清单" maxlength="512" placeholder="自定义 HTTPS 清单，留空使用官方 GitHub">
+            <button id="save-updates" class="primary" disabled>保存渠道</button>
+            <button id="check-updates" disabled>立即检查</button>
+        </div>
+        <div id="update-state" class="muted" role="status"></div>
+        <div class="row" id="release" hidden>
+            <a id="release-page" target="_blank" rel="noreferrer noopener"></a>
+            <button id="skip-update">跳过此版</button>
+        </div>
+    </section>
+
+    <section class="panel" data-view="settings" hidden>
         <h2>网络部署与零信任</h2>
         <div class="security-grid">
             <div class="field"><label for="deployment-mode">部署模式</label><select id="deployment-mode"><option value="lan">局域网</option><option value="publicdirect">公网直连</option><option value="reverseproxy">反向代理</option></select></div>
@@ -404,7 +488,7 @@ public static class HtmlPages
         <pre id="proxy-config" class="config-preview" hidden></pre>
     </section>
 
-    <section class="grid access-grid">
+    <section class="grid access-grid" data-view="access" hidden>
         <div class="panel">
             <h2>共享路径</h2>
             <div class="row">
@@ -427,16 +511,16 @@ public static class HtmlPages
         </div>
 
         <div class="panel">
+            <div id="review-block" hidden>
+                <h2>待审批下载</h2>
+                <div id="download-reviews"></div>
+            </div>
             <h2>客户端授权</h2>
             <div class="table-wrap">
                 <table>
                     <thead><tr><th>客户端</th><th style="width:105px">总权限</th><th style="width:90px">目录</th><th style="width:70px">状态</th><th style="width:190px">操作</th></tr></thead>
                     <tbody id="clients"></tbody>
                 </table>
-            </div>
-            <div id="review-block" hidden>
-                <h2>待审批下载</h2>
-                <div id="download-reviews"></div>
             </div>
             <div id="client-root-editor" class="client-root-editor" hidden>
                 <h2 id="client-root-title">目录授权</h2>
@@ -465,25 +549,24 @@ public static class HtmlPages
         </div>
     </section>
 
-    <section class="panel">
-        <h2>文件管理</h2>
-        <div class="row">
-            <select id="root-select"></select>
+    <section class="panel" data-view="files" id="file-workspace">
+        <div class="row file-header">
+            <h2>文件管理</h2>
+            <select id="root-select" aria-label="当前共享目录"></select>
+            <button data-jump="access">管理共享</button>
             <span id="current-path" class="muted">/</span>
             <span id="selection-count" class="muted">已选 0 项</span>
-        </div>
-        <div class="row">
-            <select id="file-sort">
+            <select id="file-sort" aria-label="排序字段">
                 <option value="name">按名称</option>
                 <option value="type">按类型</option>
                 <option value="size">按大小</option>
                 <option value="modified">按修改时间</option>
             </select>
-            <select id="file-direction">
+            <select id="file-direction" aria-label="排序方向">
                 <option value="asc">升序</option>
                 <option value="desc">降序</option>
             </select>
-            <select id="file-page-size">
+            <select id="file-page-size" aria-label="每页数量">
                 <option value="20">每页 20</option>
                 <option value="50">每页 50</option>
                 <option value="100">每页 100</option>
@@ -497,12 +580,17 @@ public static class HtmlPages
             <button id="zip" disabled>下载所选</button>
             <button id="temp-share" disabled>生成临时分享二维码</button>
             <button id="delete" class="danger" disabled>删除所选</button>
+        </div>
+        <details id="share-options">
+            <summary>临时分享选项</summary>
+            <div class="row">
             <input id="temp-share-name" aria-label="本次取件名称" maxlength="80" placeholder="本次取件名称（可选）">
             <input id="temp-share-ttl" type="number" min="1" max="1440" placeholder="有效期分钟，默认10">
             <input id="temp-share-max-downloads" type="number" min="1" max="1000" placeholder="最大下载次数">
-            <input id="file-input" type="file" multiple hidden>
-            <input id="folder-input" type="file" webkitdirectory multiple hidden>
-        </div>
+            </div>
+        </details>
+        <input id="file-input" type="file" multiple hidden>
+        <input id="folder-input" type="file" webkitdirectory multiple hidden>
         <div id="file-drop" class="drop-zone">拖拽文件到这里，可添加到当前共享文件夹。</div>
         <div class="table-wrap">
             <table>
@@ -517,8 +605,7 @@ public static class HtmlPages
         </div>
     </section>
 
-    <section class="grid">
-        <div class="panel">
+    <section class="panel" data-view="pair" hidden>
             <h2>设备配对二维码</h2>
             <div class="two-col pairing-layout">
                 <div class="pair-qr-panel">
@@ -537,10 +624,10 @@ public static class HtmlPages
                     </table>
                 </div>
             </div>
-        </div>
+    </section>
 
-        <div class="panel">
-            <h2>临时分享</h2>
+    <section class="panel" data-view="shares" hidden>
+            <div class="row"><h2 style="margin:0">临时分享</h2><button data-jump="files">返回文件管理</button></div>
             <div id="share-result"></div>
             <div class="filters compact-filters">
                 <input id="share-client-filter" placeholder="客户端/创建者">
@@ -561,10 +648,9 @@ public static class HtmlPages
                 <span id="share-page-info">第 1 / 1 页</span>
                 <button id="share-next">下一页</button>
             </div>
-        </div>
     </section>
 
-    <section class="panel">
+    <section class="panel" data-view="files">
         <div class="row"><h2 style="margin:0">共享目录磁盘容量</h2>
             <span id="storage-time" class="muted"></span>
             <button id="storage-refresh" style="margin-left:auto">刷新</button>
@@ -573,7 +659,7 @@ public static class HtmlPages
     </section>
 
 
-    <section class="panel">
+    <section class="panel" data-view="activity" hidden>
         <h2>传输任务</h2>
         <div id="transfer-tools">
             <select id="transfer-kind" aria-label="传输方向"><option value="">全部方向</option><option value="upload">上传</option><option value="download">下载</option></select>
@@ -595,7 +681,7 @@ public static class HtmlPages
         </div>
     </section>
 
-    <section class="panel">
+    <section class="panel" data-view="activity" hidden>
         <h2>访问日志</h2>
         <div class="filters">
             <input id="log-client-filter" placeholder="客户端/IP">
@@ -664,6 +750,98 @@ document.documentElement.dataset.theme = savedTheme;
 $('theme-mode').value = savedTheme;
 $('token').value = state.token;
 
+let currentView = 'files';
+function showView(name, refresh = true) {
+    if (name !== currentView && $('status').classList.contains('ok')) status('');
+    currentView = name;
+    for (const button of document.querySelectorAll('[data-tab]')) {
+        if (button.dataset.tab === name) button.setAttribute('aria-current', 'page');
+        else button.removeAttribute('aria-current');
+    }
+    for (const section of document.querySelectorAll('main > [data-view]')) {
+        section.hidden = section.dataset.view !== name;
+    }
+    window.scrollTo(0, 0);
+    if (!refresh || !state.token) return;
+    const load = { shares: loadTempShares, pair: loadPairRequests, access: loadReviews,
+        files: loadStorage, activity: () => Promise.all([loadTransfers(), loadLogs()]), settings: refreshUpdateNotice }[name];
+    if (load) load().catch(e => status(e.message, false));
+}
+for (const button of document.querySelectorAll('[data-tab], [data-jump]')) {
+    button.onclick = () => showView(button.dataset.tab || button.dataset.jump);
+}
+
+let updateBusy = false;
+function updateControls() {
+    const current = state.config?.updates;
+    const changed = current && ($('update-channel').value.trim() !== current.channel || $('update-enabled').checked !== current.enabled);
+    $('save-updates').disabled = !current || !changed || updateBusy;
+    $('check-updates').disabled = !current || changed || updateBusy;
+    $('skip-update').disabled = !current || changed || updateBusy;
+    $('update-channel').disabled = $('update-enabled').disabled = updateBusy;
+    return changed;
+}
+function displayUpdates(value, reset = false) {
+    if (!value) return;
+    state.config.updates = value;
+    if (reset) {
+        $('update-channel').value = value.channel;
+        $('update-enabled').checked = value.enabled;
+    }
+    $('server-version').textContent = 'v' + value.current;
+    $('update-badge').textContent = value.available ? '新' : '';
+    $('release').hidden = !value.available;
+    $('release-page').removeAttribute('href');
+    if (value.available) {
+        const page = new URL(value.page);
+        if (page.protocol === 'https:') {
+            $('release-page').href = page.href;
+            $('release-page').textContent = '查看 ' + value.latest + ' 发布页 · ' + page.hostname;
+        }
+    }
+    const message = value.failed ? '更新源暂不可用' : value.available ? '发现新版本' :
+        !value.lastCheck ? '尚未检查' : value.latest && value.skipped === value.latest ? '已跳过 ' + value.skipped : '暂无新版本';
+    $('update-state').textContent = message + (value.lastCheck ? ' · ' + fmtTime(value.lastCheck) : '') +
+        (value.channel ? ' · 自定义渠道' : ' · 官方 GitHub');
+    updateControls();
+}
+async function refreshUpdateNotice() {
+    if (updateBusy || updateControls() || !state.config) return;
+    const value = await api('/api/admin/updates', { headers: headers(), cache: 'no-store' });
+    if (!updateBusy && !updateControls()) displayUpdates(value, true);
+}
+async function updateAction(action) {
+    if (updateBusy || !state.config) return;
+    updateBusy = true;
+    updateControls();
+    const choice = { enabled: $('update-enabled').checked, channel: $('update-channel').value.trim() };
+    if (action === 'skip') choice.skip = state.config.updates.latest;
+    try {
+        if (action !== 'check') {
+            const updated = await api('/api/admin/updates', { method: 'POST', headers: headers(true), body: JSON.stringify(choice) });
+            displayUpdates(updated, true);
+            status(action === 'skip' ? '已跳过此版。' : '更新设置已保存。');
+            if (action === 'skip' || !updated.enabled) return;
+        }
+        $('update-state').textContent = '正在检查版本…';
+        const result = await api('/api/admin/updates/check?manual=' + (action === 'check'), { method: 'POST', headers: headers() });
+        displayUpdates(result, true);
+    } catch (e) {
+        $('update-state').textContent = e.message || '无法获取版本信息';
+    } finally {
+        updateBusy = false;
+        updateControls();
+    }
+}
+$('update-enabled').onchange = updateControls;
+$('update-channel').oninput = updateControls;
+$('save-updates').onclick = () => updateAction('save');
+$('check-updates').onclick = () => updateAction('check');
+$('skip-update').onclick = () => updateAction('skip');
+setInterval(() => {
+    if (state.token && !document.hidden) refreshUpdateNotice().catch(() => {});
+}, 1800000);
+
 const rightNames = { requireApproval:'下载审批', protectScreen:'屏幕保护与水印', preview:'预览', download:'下载', upload:'上传新文件', createFolder:'创建目录', delete:'删除', renameFile:'文件改名', renameFolder:'目录改名', overwrite:'覆盖原件' };
 function confirmWrite(scope, rights) {
     const actions = Object.keys(rightNames).filter(k => !['preview','download'].includes(k) && (!rights || rights[k]));
@@ -704,6 +882,7 @@ function status(text, ok = true) {
 
 async function api(url, options = {}) {
     const res = await fetch(url, options);
+    if (res.status === 401) throw new Error('请重新输入管理密钥。');
     if (!res.ok) throw new Error(await res.text());
     const type = res.headers.get('content-type') || '';
     return type.includes('application/json') ? await res.json() : await res.text();
@@ -852,7 +1031,13 @@ function selectedItems() {
 
 async function loadConfig(options = {}) {
     const selectedRootId = options.selectedRootId || rootId();
-    state.config = await api('/api/admin/config', { headers: headers() });
+    const first = !state.config;
+    const config = await api('/api/admin/config', { headers: headers() });
+    const resetUpdates = first || !updateControls();
+    state.config = config;
+    $('workspace-name').textContent = config.serverName;
+    displayUpdates(config.updates, resetUpdates);
+    if (first && !config.sharedRoots.length) showView('access', false);
     const picker = state.config.desktopIntegration && ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
     $('pick-root-folder').hidden = !picker;
     $('root-drop').hidden = !picker;
@@ -870,7 +1055,10 @@ async function loadConfig(options = {}) {
     loadStorage();
 
     if (options.refreshActivity) {
-        await Promise.all([loadTempShares(), loadLogs(), loadReviews(), loadPairRequests(), loadTransfers()]);
+        const loads = [loadReviews(), loadPairRequests(), loadTransfers()];
+        if (currentView === 'activity') loads.push(loadLogs());
+        if (currentView === 'shares') loads.push(loadTempShares());
+        Promise.all(loads).catch(e => status(e.message || '部分管理信息未能刷新。', false));
     }
 }
 
@@ -945,7 +1133,7 @@ function renderRoots(selectedRootId = '') {
         $('roots').appendChild(tr);
         const opt = document.createElement('option');
         opt.value = root.id;
-        opt.textContent = `${root.name} (${root.permission})`;
+        opt.textContent = `${root.name} · ${root.permission === 'readwrite' ? '读写' : '只读'}`;
         if (root.id === selectedRootId) opt.selected = true;
         $('root-select').appendChild(opt);
     }
@@ -1117,6 +1305,7 @@ function renderTransfers() {
     $('transfer-page').textContent = `第 ${transferPage} / ${pages} 页，共 ${filtered.length} 项`;
     const size = n => n ? fmtSize(n) : '0 B';
     const live = transfers.filter(active);
+    $('transfer-count').textContent = live.length || '';
     const rate = kind => size(live.reduce((sum, t) => sum + (direction(t) === kind ? t.speed : 0), 0)) + '/s';
     $('transfer-stats').textContent = `进行中 ${live.length} · 等待续传 ${transfers.filter(t => t.status === 'waiting').length} · 上传 ${rate('upload')} · 下载 ${rate('download')}`;
     const labels = { active:'传输中', receiving:'接收分块', waiting:'等待续传', verifying:'校验中', done:'已完成', failed:'失败', cancelled:'已中断', 'client-done':'手机确认完成', 'client-failed':'手机报告失败', 'client-retry':'手机等待重试' };
@@ -1186,7 +1375,8 @@ $('transfer-prev').onclick = () => { transferPage--; renderTransfers(); };
 $('transfer-next').onclick = () => { transferPage++; renderTransfers(); };
 $('transfer-refresh').onclick = loadTransfers;
 document.addEventListener('visibilitychange', loadTransfers);
-setInterval(loadTransfers, 3000);
+setInterval(() => { if (currentView === 'activity') loadTransfers(); }, 3000);
+setInterval(() => { if (currentView !== 'activity') loadTransfers(); }, 30000);
 renderTransfers();
 
 async function loadLogs() {
@@ -1250,6 +1440,7 @@ function renderFiles(pageResult = null) {
             ? `<button class="name-btn" type="button">${fileName}</button>`
             : `<button class="name-btn" type="button" title="点击预览或打开">${fileName}</button>`;
         tr.innerHTML = `<td><input type="checkbox"></td><td>${name}</td><td>${file.type === 'folder' ? '文件夹' : '文件'}</td><td>${fmtSize(file.size)}</td><td>${fmtTime(file.modifiedTime)}</td>`;
+        tr.querySelector('input').setAttribute('aria-label', '选择 ' + file.name);
         tr.querySelector('input').onchange = e => { e.target.checked ? state.selected.add(key) : state.selected.delete(key); updateSelection(); };
         const nameButton = tr.querySelector('.name-btn');
         if (file.type === 'folder') {
@@ -1259,7 +1450,9 @@ function renderFiles(pageResult = null) {
         }
         $('files').appendChild(tr);
     }
-    if (state.files.length === 0) $('files').innerHTML = '<tr><td colspan="5" class="muted">当前文件夹为空。</td></tr>';
+    if (state.files.length === 0) $('files').innerHTML = rootId()
+        ? '<tr><td colspan="5" class="muted">当前文件夹为空。</td></tr>'
+        : '<tr><td colspan="5" class="muted">暂无共享目录</td></tr>';
     if (pageResult) {
         $('file-page-info').textContent = `第 ${pageResult.page} / ${pageResult.totalPages} 页，共 ${pageResult.total} 项`;
         $('file-prev').disabled = pageResult.page <= 1;
@@ -1281,6 +1474,7 @@ function updateSelection() {
 async function loadReviews() {
     if (!state.token) return;
     const rows = await api('/api/admin/download-requests', { headers: headers() });
+    $('review-count').textContent = rows.length || '';
     $('review-block').hidden = !rows.length;
     $('download-reviews').replaceChildren();
     for (const row of rows) {
@@ -1311,11 +1505,12 @@ async function loadReviews() {
 async function loadPairRequests() {
     if (!state.token) return;
     const rows = await api('/api/admin/pairing/requests', { headers: headers() });
+    $('pair-count').textContent = rows.filter(r => r.status === 'pending').length || '';
     $('pair-requests').innerHTML = '';
     for (const r of rows) {
         const tr = document.createElement('tr');
         const requestId = escapeHtml(r.requestId);
-        tr.innerHTML = `<td>${escapeHtml(r.clientName)}<br><span class="muted">${escapeHtml(r.clientId)}</span></td><td>${escapeHtml(r.status)}</td><td>${r.status === 'pending' ? `<button data-r="${requestId}" data-p="readonly">只读</button> <button data-r="${requestId}" data-p="readwrite">读写</button> <button class="danger" data-d="${requestId}">拒绝</button>` : '-'}</td>`;
+        tr.innerHTML = `<td>${escapeHtml(r.clientName)}<br><span class="muted">${escapeHtml(r.clientId)}</span></td><td>${escapeHtml(({pending:'待审批',approved:'已批准',denied:'已拒绝',expired:'已过期'})[r.status] || r.status)}</td><td>${r.status === 'pending' ? `<button data-r="${requestId}" data-p="readonly">只读</button> <button data-r="${requestId}" data-p="readwrite">读写</button> <button class="danger" data-d="${requestId}">拒绝</button>` : '-'}</td>`;
         for (const btn of tr.querySelectorAll('[data-r]')) btn.onclick = () => approvePair(btn.dataset.r, btn.dataset.p);
         const deny = tr.querySelector('[data-d]');
         if (deny) deny.onclick = () => denyPair(deny.dataset.d);
@@ -1669,6 +1864,7 @@ $('temp-share').onclick = async () => {
         $('temp-share-name').value = '';
         $('share-result').innerHTML = `<p><a href="${escapeHtml(result.url)}" target="_blank">${escapeHtml(result.url)}</a></p><img class="qr" src="${escapeHtml(result.qrDataUrl)}" alt="临时分享二维码">`;
         state.sharePage = 1;
+        showView('shares', false);
         await loadTempShares();
         status('临时分享二维码已生成。');
     } catch (e) { status(e.message, false); }
@@ -1704,8 +1900,9 @@ $('make-pair').onclick = async () => {
 };
 
 setInterval(() => { if (!document.hidden) loadReviews().catch(() => {}); }, 5000);
-setInterval(() => loadPairRequests().catch(() => {}), 10000);
-if (state.token) loadConfig({ refreshActivity: true }).then(() => refreshFileManager('/').catch(() => {})).catch(e => status(e.message, false));
+setInterval(() => { if (!document.hidden) loadPairRequests().catch(() => {}); }, 10000);
+if (state.token) loadConfig({ refreshActivity: true }).then(() => refreshFileManager('/')).catch(e => status(e.message || '请重新输入管理密钥。', false));
+else status('请输入管理密钥以连接服务器。');
 </script>
 </body>
 </html>
