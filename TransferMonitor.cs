@@ -1,3 +1,6 @@
+using System.Diagnostics;
+using System.Diagnostics.Tracing;
+
 namespace LanFileServer;
 
 /// <summary>只保留正在传输的任务和最近完成的记录，不记录密钥、查询串或磁盘绝对路径。</summary>
@@ -337,6 +340,49 @@ internal sealed class TransferMonitor
         {
             await target.WriteAsync(buffer, cancellationToken);
             record(buffer.Length);
+        }
+    }
+}
+
+/// <summary>仅在本机诊断监听器启用时测量流式读取，不输出路径、凭据、设备地址或文件内容。</summary>
+[EventSource(Name = "LanFileServer-StreamRanges", Guid = "457bcf1f-e042-4ab5-b515-cc672300da67")]
+internal sealed class StreamRangeEvents : EventSource
+{
+    internal static readonly StreamRangeEvents Log = new();
+
+    private StreamRangeEvents() : base(EventSourceSettings.EtwSelfDescribingEventFormat) { }
+
+    [Event(1, Level = EventLevel.Informational)]
+    public void RangeSent(long start, long requested, long written, long size, long auditUs, long elapsedUs, int status)
+        => WriteEvent(1, start, requested, written, size, auditUs, elapsedUs, status);
+
+    internal static IResult Measure(IResult result, long started, long audited) =>
+        new MeasuredResult(result, started, audited);
+
+    private sealed class MeasuredResult(IResult result, long started, long audited) : IResult
+    {
+        public async Task ExecuteAsync(HttpContext context)
+        {
+            var response = context.Response;
+            var original = response.Body;
+            long written = 0;
+            response.Body = new TransferMonitor.CountingStream(original, count => written += count);
+            try
+            {
+                await result.ExecuteAsync(context);
+            }
+            finally
+            {
+                response.Body = original;
+                if (Log.IsEnabled() && response.StatusCode == StatusCodes.Status206PartialContent &&
+                    System.Net.Http.Headers.ContentRangeHeaderValue.TryParse(response.Headers.ContentRange.ToString(), out var range) &&
+                    range.From is long first && range.To is long last && range.Length is long length)
+                {
+                    Log.RangeSent(first, last - first + 1, written, length,
+                        Stopwatch.GetElapsedTime(started, audited).Ticks / 10,
+                        Stopwatch.GetElapsedTime(started).Ticks / 10, context.RequestAborted.IsCancellationRequested ? 499 : 206);
+                }
+            }
         }
     }
 }

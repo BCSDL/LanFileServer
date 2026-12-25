@@ -362,7 +362,14 @@ internal sealed class ResumableUploads
             token.ThrowIfCancellationRequested();
             item = item with { Digest = hash, Updated = DateTimeOffset.UtcNow };
             Save(item);
-            File.Move(stage, target, false);
+            lock (FileAccessHelpers.MutationGate)
+            {
+                if (!StillWritable(request, item) || FileAccessHelpers.IsReparsePoint(stage))
+                {
+                    return Fail(Results.StatusCode(403), "共享目录不可写或授权已变更");
+                }
+                File.Move(stage, target, false);
+            }
             item = item with { Done = true };
             Save(item);
             Report(item, "done");

@@ -942,7 +942,8 @@ public static class LanFileServerEndpoints
                 return Results.BadRequest("共享路径不存在");
             }
 
-            if (!AccessPolicy.Effective(auth, root).Preview)
+            var rights = AccessPolicy.Effective(auth, root);
+            if (!rights.Preview)
             {
                 return WriteAccessDenied(auth);
             }
@@ -958,8 +959,26 @@ public static class LanFileServerEndpoints
                 return Results.NotFound("文件不存在");
             }
 
-            store.AddLog(request, auth, "stream", $"{root.Id}:{path}", "ok");
-            return FileAccessHelpers.FileResult(fullPath, download: false, includeValidators: true);
+            long started = StreamRangeEvents.Log.IsEnabled() ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            try
+            {
+                store.AddLog(request, auth, "stream", $"{root.Id}:{path}", "ok");
+            }
+            catch (Microsoft.Data.Sqlite.SqliteException ex)
+            {
+                // 未提交审计记录前不打开原件，避免将存储异常误报为客户端网络超时。
+                app.Logger.LogError(ex, "流式读取的审计记录未能提交");
+                return Results.Problem(statusCode: StatusCodes.Status503ServiceUnavailable,
+                    title: "审计存储暂不可用，请稍后重试");
+            }
+            long audited = started == 0 ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
+            var result = FileAccessHelpers.FileResult(fullPath, download: false, includeValidators: true);
+            // 仅向可直接下载的请求明确授权会话缓存。旧客户端和普通 HTTP 缓存不依赖这个提示。
+            if (rights is { Download: true, RequireApproval: false, ProtectScreen: false })
+            {
+                request.HttpContext.Response.Headers["X-LFS-Session-Cache"] = "allow";
+            }
+            return started == 0 ? result : StreamRangeEvents.Measure(result, started, audited);
         }).RequireRateLimiting(DeploymentSecurity.TransferRatePolicy);
 
         app.MapGet("/api/preview/text", async (HttpRequest request, string? rootId, string? path, int? maxChars) =>
@@ -1233,33 +1252,64 @@ public static class LanFileServerEndpoints
                 resolvedItems.Add((item, fullPath));
             }
 
-            foreach (var resolved in resolvedItems)
+            if (items.Any(item => string.IsNullOrWhiteSpace(item.Etag)))
             {
-                var item = resolved.Item;
-                string fullPath = resolved.FullPath;
-                var live = ResolveRoot(store, item.RootId);
-                if (live == null || !AccessPolicy.Effective(store.Authenticate(request), live).Delete ||
-                    !EnsureRootAllowed(live, out _) || FileAccessHelpers.SafePath(live.PhysicalPath, item.Path) != fullPath)
+                return Results.Text("缺少文件版本，请升级客户端并刷新列表", statusCode: 428);
+            }
+
+            var results = new List<object>();
+            int failed = 0, changed = 0;
+            foreach (var (item, fullPath) in resolvedItems)
+            {
+                void Record(string status, string message) =>
+                    results.Add(new { item.RootId, path = "/" + item.Path, status, message });
+
+                try
                 {
-                    return Results.StatusCode(403);
+                    lock (FileAccessHelpers.MutationGate)
+                    {
+                        var live = ResolveRoot(store, item.RootId);
+                        if (live == null || !AccessPolicy.Effective(store.Authenticate(request), live).Delete ||
+                            !EnsureRootAllowed(live, out _) || FileAccessHelpers.SafePath(live.PhysicalPath, item.Path) != fullPath)
+                        {
+                            failed++;
+                            Record("failed", "共享路径或权限已变更");
+                            continue;
+                        }
+                        if (!File.Exists(fullPath) && !Directory.Exists(fullPath))
+                        {
+                            missing.Add(item);
+                            Record("missing", "已不存在，跳过");
+                            continue;
+                        }
+                        var current = FileAccessHelpers.ToFileItem(live, fullPath);
+                        if (current.Etag != item.Etag)
+                        {
+                            changed++;
+                            Record("changed", "版本已变化，请刷新并重新确认");
+                            continue;
+                        }
+                        if (current.Type == "folder")
+                        {
+                            Directory.Delete(fullPath, recursive: true);
+                        }
+                        else
+                        {
+                            File.Delete(fullPath);
+                        }
+                        deleted.Add(item);
+                        Record("ok", "已删除");
+                    }
                 }
-                if (File.Exists(fullPath))
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
-                    File.Delete(fullPath);
-                    deleted.Add(item);
-                }
-                else if (Directory.Exists(fullPath))
-                {
-                    Directory.Delete(fullPath, recursive: true);
-                    deleted.Add(item);
-                }
-                else
-                {
-                    missing.Add(item);
+                    failed++;
+                    Record("failed", "无法删除，请检查占用和权限后重试");
                 }
             }
 
-            store.AddLog(request, auth, "delete", $"{deleted.Count} item(s)", "ok");
+            var message = $"删除成功 {deleted.Count}，跳过 {missing.Count}，版本变化 {changed}，失败 {failed}";
+            store.AddLog(request, auth, "delete", $"{items.Count} item(s)", message);
             foreach (var group in deleted.GroupBy(item => item.RootId, StringComparer.OrdinalIgnoreCase))
             {
                 var changedRoot = ResolveRoot(store, group.Key);
@@ -1269,7 +1319,21 @@ public static class LanFileServerEndpoints
                 }
             }
 
-            return Results.Ok(new { message = "批量删除完成", deletedCount = deleted.Count, missingCount = missing.Count, deleted, missing });
+            if (items.Count == 1 && changed == 1)
+            {
+                return Results.Text("文件已变化，未删除。请刷新并重新确认", statusCode: 412);
+            }
+            return Results.Ok(new
+            {
+                message,
+                deletedCount = deleted.Count,
+                missingCount = missing.Count,
+                failedCount = failed,
+                changedCount = changed,
+                results,
+                deleted,
+                missing
+            });
         });
 
         app.MapPost("/api/files/rename", (HttpRequest request, FileRenameRequest rename) =>
@@ -1338,15 +1402,39 @@ public static class LanFileServerEndpoints
                 return Results.Conflict("同名文件或文件夹已经存在");
             }
 
+            if (string.IsNullOrWhiteSpace(rename.Etag))
+            {
+                return Results.Text("缺少文件版本，请升级客户端并刷新列表", statusCode: 428);
+            }
             try
             {
-                if (isFile)
+                lock (FileAccessHelpers.MutationGate)
                 {
-                    File.Move(sourcePath, targetPath);
-                }
-                else
-                {
-                    Directory.Move(sourcePath, targetPath);
+                    var live = ResolveRoot(store, rename.RootId);
+                    if (live == null || !EnsureRootAllowed(live, out _) ||
+                        FileAccessHelpers.SafePath(live.PhysicalPath, normalizedSource) != sourcePath ||
+                        FileAccessHelpers.SafePath(live.PhysicalPath, targetRelative) != targetPath)
+                    {
+                        return Results.StatusCode(403);
+                    }
+                    var allowed = AccessPolicy.Effective(store.Authenticate(request), live);
+                    if (!(isFile ? allowed.RenameFile : allowed.RenameFolder))
+                    {
+                        return Results.StatusCode(403);
+                    }
+                    var current = FileAccessHelpers.ToFileItem(live, sourcePath);
+                    if (current.Etag != rename.Etag || (current.Type == "file") != isFile)
+                    {
+                        return Results.Text("文件已变化，未重命名。请刷新并重新确认", statusCode: 412);
+                    }
+                    if (isFile)
+                    {
+                        File.Move(sourcePath, targetPath);
+                    }
+                    else
+                    {
+                        Directory.Move(sourcePath, targetPath);
+                    }
                 }
             }
             catch (IOException ex)

@@ -50,11 +50,36 @@ public static class DeploymentSecurity
         services.AddRateLimiter(options =>
         {
             options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+            options.OnRejected = (rejection, _) =>
+            {
+                bool timed = rejection.Lease.TryGetMetadata(MetadataName.RetryAfter, out var delay);
+                var response = rejection.HttpContext.Response;
+                response.Headers.RetryAfter = timed
+                    ? Math.Max(1, (int)Math.Ceiling(delay.TotalSeconds)).ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    : "1";
+                response.Headers["X-LFS-Limit"] = timed ? "frequency" : "concurrency";
+                return ValueTask.CompletedTask;
+            };
             options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(context =>
             {
                 if (!store.IsRateLimitingEnabled)
                 {
                     return RateLimitPartition.GetNoLimiter("disabled");
+                }
+
+                // 播放器会把同一文件拆成大量 Range 请求；按配对限速，不挤占列表等操作的额度。
+                if (IsPlaybackRange(context.Request, store))
+                {
+                    return RateLimitPartition.GetTokenBucketLimiter(
+                        "media:" + ClientPartition(context),
+                        _ => new TokenBucketRateLimiterOptions
+                        {
+                            TokenLimit = 192,
+                            TokensPerPeriod = 96,
+                            ReplenishmentPeriod = TimeSpan.FromMilliseconds(500),
+                            QueueLimit = 0,
+                            AutoReplenishment = true
+                        });
                 }
 
                 return RateLimitPartition.GetFixedWindowLimiter(
@@ -229,6 +254,25 @@ public static class DeploymentSecurity
                 QueueLimit = 0,
                 AutoReplenishment = true
             });
+    }
+
+    private static bool IsPlaybackRange(HttpRequest request, ServerStore store)
+    {
+        if (!request.IsHttps || !HttpMethods.IsGet(request.Method) || request.Path != "/api/stream" ||
+            !request.Headers.ContainsKey("Range") ||
+            !System.Net.Http.Headers.RangeHeaderValue.TryParse(request.Headers.Range.ToString(), out var range) ||
+            !range.Unit.Equals("bytes", StringComparison.OrdinalIgnoreCase) || range.Ranges.Count != 1)
+        {
+            return false;
+        }
+        var auth = store.Authenticate(request);
+        if (auth.Client == null)
+        {
+            return false;
+        }
+        string? rootId = request.Query["rootId"].FirstOrDefault();
+        var root = string.IsNullOrWhiteSpace(rootId) ? store.FirstRoot() : store.FindRoot(rootId.Trim());
+        return root != null && AccessPolicy.Effective(auth, root).Preview;
     }
 
     private static string ClientPartition(HttpContext context)

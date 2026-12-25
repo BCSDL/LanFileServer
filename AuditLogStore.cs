@@ -2,12 +2,18 @@ using Microsoft.Data.Sqlite;
 
 namespace LanFileServer;
 
-/// <summary>独立保存最近 2000 条访问记录。短连接避免服务停止后仍占用数据库文件。</summary>
+/// <summary>独立保存最近 2000 条访问记录。服务运行时复用串行写连接，查询仍用独立快照。</summary>
 internal sealed class AuditLogStore
 {
     private const int Capacity = 2000;
+    private const int CheckpointInterval = 64;
     private readonly string _connectionString;
     private readonly Lazy<bool> _initialized;
+    private readonly object _writer = new();
+    private SqliteConnection? _liveWriter;
+    private Task _checkpoint = Task.CompletedTask;
+    private int _commits;
+    private ILogger? _logger;
 
     internal AuditLogStore(string configPath)
     {
@@ -27,7 +33,15 @@ internal sealed class AuditLogStore
         try
         {
             var audit = new AuditLogStore(Path.Combine(directory.FullName, "check.json"));
-            audit.Append([new AccessLogEntry { LogId = "check" }]);
+            audit.StartWriter(Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+            try
+            {
+                audit.Append([new AccessLogEntry { LogId = "check" }]);
+            }
+            finally
+            {
+                audit.StopWriter();
+            }
             if (audit.Search(id: "check").Total != 1)
             {
                 throw new InvalidDataException("SQLite 读写自检失败");
@@ -37,6 +51,75 @@ internal sealed class AuditLogStore
         finally
         {
             directory.Delete(recursive: true);
+        }
+    }
+
+    /// <summary>仅在宿主运行期间持有写连接。启动前迁移、离线工具仍使用短连接。</summary>
+    internal void StartWriter(ILogger logger)
+    {
+        lock (_writer)
+        {
+            _ = _initialized.Value;
+            if (_liveWriter != null)
+            {
+                throw new InvalidOperationException("审计写连接已经启动");
+            }
+            var db = new SqliteConnection(_connectionString);
+            try
+            {
+                db.Open();
+                using var command = db.CreateCommand();
+                command.CommandText = "PRAGMA journal_mode=WAL";
+                if (!string.Equals(command.ExecuteScalar() as string, "wal", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException("审计库无法启用 WAL，请检查配置目录和本地磁盘权限");
+                }
+                // 每笔事务等待 WAL 同步。正常由后台回写，异常积压时保留 SQLite 自身的回写保护。
+                command.CommandText = "PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=4096;";
+                command.ExecuteNonQuery();
+                _commits = 0;
+                _logger = logger;
+                _liveWriter = db;
+            }
+            catch
+            {
+                db.Dispose();
+                throw;
+            }
+        }
+    }
+
+    internal void StopWriter()
+    {
+        lock (_writer)
+        {
+            try
+            {
+                _checkpoint.GetAwaiter().GetResult();
+            }
+            finally
+            {
+                _liveWriter?.Dispose();
+                _liveWriter = null;
+                _logger = null;
+            }
+        }
+    }
+
+    // 后台只回写已经提交的 WAL 页，不排队或持有任何尚未入库的日志。
+    private void Checkpoint(ILogger logger)
+    {
+        try
+        {
+            using var db = new SqliteConnection(_connectionString);
+            db.Open();
+            using var command = db.CreateCommand();
+            command.CommandText = "PRAGMA wal_checkpoint(PASSIVE)";
+            command.ExecuteNonQuery();
+        }
+        catch (SqliteException ex)
+        {
+            logger.LogWarning(ex, "审计库回写失败，已提交记录仍在 WAL 中，下次回写将重试");
         }
     }
 
@@ -58,20 +141,47 @@ internal sealed class AuditLogStore
         return true;
     }
 
-    /// <summary>单条写入和旧 JSON 迁移使用同一事务；重复导入同一份旧配置不会产生重复记录。</summary>
-    internal void Append(IEnumerable<AccessLogEntry> entries)
+    /// <summary>只有迁移旧 JSON 时允许去重，运行时的写入冲突必须报告错误。</summary>
+    internal void Append(IEnumerable<AccessLogEntry> entries, bool importingLegacy = false)
     {
-        _ = _initialized.Value;
-        using var db = new SqliteConnection(_connectionString);
-        db.Open();
+        // SQLite 同一时刻只能提交一个写事务，先在进程内排队，避免并发 Range 请求反复等待数据库锁。
+        lock (_writer)
+        {
+            _ = _initialized.Value;
+            if (_liveWriter == null)
+            {
+                using var db = new SqliteConnection(_connectionString);
+                db.Open();
+                AppendCore(db, entries, importingLegacy);
+                return;
+            }
+            AppendCore(_liveWriter, entries, importingLegacy);
+            if (++_commits >= CheckpointInterval && _checkpoint.IsCompleted)
+            {
+                _commits = 0;
+                var logger = _logger!;
+                // 不把当前 HTTP 请求的执行上下文带给回写任务。
+                using (ExecutionContext.SuppressFlow())
+                {
+                    _checkpoint = Task.Run(() => Checkpoint(logger));
+                }
+            }
+        }
+    }
+
+    private static void AppendCore(SqliteConnection db, IEnumerable<AccessLogEntry> entries, bool importingLegacy)
+    {
         using var transaction = db.BeginTransaction();
         using var insert = db.CreateCommand();
         insert.Transaction = transaction;
         insert.CommandText = """
             INSERT INTO audit(log_id, ticks, actor_id, actor_name, action, target, result, remote_ip)
             VALUES ($log, $ticks, $actor, $name, $action, $target, $result, $ip)
-            ON CONFLICT(log_id, ticks, actor_id, action, target) DO NOTHING;
             """;
+        if (importingLegacy)
+        {
+            insert.CommandText += " ON CONFLICT(log_id, ticks, actor_id, action, target) DO NOTHING";
+        }
         foreach (var key in new[] { "$log", "$actor", "$name", "$action", "$target", "$result", "$ip" })
         {
             insert.Parameters.Add(key, SqliteType.Text);
@@ -156,4 +266,22 @@ internal sealed class AuditLogStore
         }
         return result;
     }
+}
+
+/// <summary>随 Web 宿主开启、关闭审计写连接，也处理启动中断和直接释放宿主的情况。</summary>
+internal sealed class AuditWriter(ServerStore store, ILogger<AuditWriter> logger) : IHostedService, IDisposable
+{
+    public Task StartAsync(CancellationToken cancellationToken)
+    {
+        store.Audit.StartWriter(logger);
+        return Task.CompletedTask;
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken)
+    {
+        Dispose();
+        return Task.CompletedTask;
+    }
+
+    public void Dispose() => store.Audit.StopWriter();
 }

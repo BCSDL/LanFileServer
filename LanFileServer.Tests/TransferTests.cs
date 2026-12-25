@@ -102,6 +102,102 @@ public sealed partial class CoreBehaviorTests
     }
 
     [Fact]
+    public void Audit_DuplicateLiveRecordRollsBackTheWholeBatch()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var first = new AccessLogEntry { LogId = "already-committed", Time = DateTime.UtcNow };
+        store.Audit.Append([first]);
+        Assert.Throws<Microsoft.Data.Sqlite.SqliteException>(() =>
+            store.Audit.Append([new AccessLogEntry { LogId = "must-rollback" }, first]));
+        Assert.Equal(first.LogId, Assert.Single(store.Audit.Search().Items).LogId);
+    }
+
+    [Fact]
+    public async Task Audit_StreamCommitFailureReturnsNoFileAndNextRequestCanRecover()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var root = store.AddRoot(new AddRootRequest { Path = temp.Data, Name = "media" });
+        temp.Create("audit.mp4", "fixture-content");
+        await using var app = await StartLoopbackAsync(store);
+        using var http = LoopbackClient(app);
+        http.DefaultRequestHeaders.Authorization = new("Bearer", store.AdminToken);
+        http.DefaultRequestHeaders.Range = new(0, 6);
+        string url = $"/api/stream?rootId={root.Id}&path=/audit.mp4";
+        using var db = OpenAuditDatabase();
+        using var sql = db.CreateCommand();
+        sql.CommandText = """
+            CREATE TRIGGER audit_test_failure BEFORE INSERT ON audit
+            BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;
+            """;
+        sql.ExecuteNonQuery();
+        using var rejected = await http.GetAsync(url);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, rejected.StatusCode);
+        Assert.Null(rejected.Content.Headers.ContentRange);
+        Assert.DoesNotContain("fixture", await rejected.Content.ReadAsStringAsync());
+        Assert.Empty(store.Audit.Search().Items);
+        sql.CommandText = "DROP TRIGGER audit_test_failure";
+        sql.ExecuteNonQuery();
+        using var accepted = await http.GetAsync(url);
+        Assert.Equal(HttpStatusCode.PartialContent, accepted.StatusCode);
+        Assert.Equal("fixture", await accepted.Content.ReadAsStringAsync());
+        Assert.Equal("stream", Assert.Single(store.Audit.Search().Items).Action);
+    }
+
+    private static Microsoft.Data.Sqlite.SqliteConnection OpenAuditDatabase()
+    {
+        var db = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+        {
+            DataSource = Path.Combine(AppPaths.ConfigDirectory, "lanfileserver.audit.db"),
+            Pooling = false,
+            Mode = Microsoft.Data.Sqlite.SqliteOpenMode.ReadWrite
+        }.ToString());
+        db.Open();
+        return db;
+    }
+
+    [Fact]
+    public async Task Audit_WritesRemainVisibleAcrossCheckpointsAndRestart()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        await using (var app = await StartLoopbackAsync(store))
+        {
+            using var db = OpenAuditDatabase();
+            using var query = db.CreateCommand();
+            query.CommandText = "PRAGMA journal_mode";
+            Assert.Equal("wal", query.ExecuteScalar());
+            // 持有旧快照，覆盖回写暂时不能合并新页的情况。
+            using var snapshot = db.BeginTransaction(deferred: true);
+            query.Transaction = snapshot;
+            query.CommandText = "SELECT count(*) FROM audit";
+            Assert.Equal(0L, query.ExecuteScalar());
+            await Task.WhenAll(Enumerable.Range(0, 4).Select(worker => Task.Run(() =>
+            {
+                for (int i = 0; i < 48; i++)
+                {
+                    store.AddLog(new Microsoft.AspNetCore.Http.DefaultHttpContext().Request,
+                        new AuthContext { ActorId = "device" }, "stream", $"{worker}/{i}", "ok");
+                }
+            })));
+            Assert.Equal(0L, query.ExecuteScalar());
+            Assert.Equal(192, store.Audit.Search().Total);
+            snapshot.Commit();
+            query.Transaction = null;
+            Assert.Equal(192L, query.ExecuteScalar());
+        }
+        var restarted = new ServerStore(AppContext.BaseDirectory);
+        var logs = restarted.Audit.Search(pageSize: 200);
+        Assert.Equal(192, logs.Items.Select(row => row.LogId).Distinct().Count());
+        Assert.Equal(192, logs.Items.Select(row => row.Target).Distinct().Count());
+        using var reopened = OpenAuditDatabase();
+        using var check = reopened.CreateCommand();
+        check.CommandText = "PRAGMA integrity_check";
+        Assert.Equal("ok", check.ExecuteScalar());
+    }
+
+    [Fact]
     public async Task Audit_RetainsNewestAndPagesConcurrentWrites()
     {
         using var temp = new TransferDirectory();
@@ -804,6 +900,10 @@ public sealed partial class CoreBehaviorTests
         var store = new ServerStore(AppContext.BaseDirectory);
         File.WriteAllBytes(Path.Combine(temp.Data, "test + #中.bin"),
             Enumerable.Range(0, 1024 * 1024 + 17).Select(i => (byte)i).ToArray());
+        using (var large = File.Create(Path.Combine(temp.Data, "large.bin")))
+        {
+            large.SetLength(32 * 1024 * 1024);
+        }
         await using var app = await StartLoopbackAsync(store);
         int port = new Uri(app.Urls.Single()).Port;
         async Task<string> Adb(params string[] args)
@@ -826,6 +926,7 @@ public sealed partial class CoreBehaviorTests
         {
             var result = await Adb("shell", "am", "instrument", "-w", "-e", "integrity", "server", "-e", "testTlsPin",
                 store.ListenerCertificate!.FingerprintSha256, "com.jetbrains.kmpapp.queuecheck.test/com.jetbrains.kmpapp.downloads.QueueCheckRunner");
+            Console.WriteLine(result);
             Assert.Contains("PASS: interrupted resume, mismatch rejected, retry and shared stream", result);
         }
         finally
@@ -875,6 +976,53 @@ public sealed partial class CoreBehaviorTests
     }
 
     [Fact]
+    public async Task Mutations_RequireVersionAndReturnPerItemResults()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var root = store.AddRoot(new AddRootRequest { Path = temp.Data, Permission = Permissions.ReadWrite });
+        temp.Create("a.txt", "v1");
+        temp.Create("b.txt", "v2");
+        temp.Create("c.txt", "v3");
+        Directory.CreateDirectory(Path.Combine(temp.Data, "folder"));
+        await using var app = await StartLoopbackAsync(store);
+        using var http = LoopbackClient(app);
+        http.DefaultRequestHeaders.Authorization = new("Bearer", store.AdminToken);
+        var items = await http.GetFromJsonAsync<List<FileItem>>($"/api/files?rootId={root.Id}");
+        Assert.NotNull(items);
+        var a = items.Single(x => x.Name == "a.txt");
+        var b = items.Single(x => x.Name == "b.txt");
+        const string rename = "/api/files/rename";
+        const string delete = "/api/files/delete";
+        var unversioned = new { a.RootId, a.Path, newName = "x.txt" };
+        Assert.Equal(428, (int)(await http.PostAsJsonAsync(rename, unversioned)).StatusCode);
+        var invalid = new { items = new object[] { b, unversioned } };
+        Assert.Equal(428, (int)(await http.PostAsJsonAsync(delete, invalid)).StatusCode);
+        Assert.True(File.Exists(Path.Combine(temp.Data, "b.txt")));
+        string file = Path.Combine(temp.Data, "a.txt");
+        File.WriteAllText(file, "new version");
+        Directory.SetLastWriteTimeUtc(Path.Combine(temp.Data, "folder"), DateTime.UtcNow.AddMinutes(-5));
+        File.Delete(Path.Combine(temp.Data, "c.txt"));
+        Assert.Equal(412, (int)(await http.PostAsJsonAsync(rename, new { a.RootId, a.Path, a.Etag, newName = "x.txt" })).StatusCode);
+        Assert.Equal(412, (int)(await http.PostAsJsonAsync(delete, new { items = new[] { a } })).StatusCode);
+        using var response = await http.PostAsJsonAsync(delete, new { items });
+        response.EnsureSuccessStatusCode();
+        var result = await response.Content.ReadFromJsonAsync<JsonElement>();
+        var outcomes = result.GetProperty("results").EnumerateArray()
+            .ToDictionary(x => x.GetProperty("path").GetString()!, x => x.GetProperty("status").GetString());
+        Assert.Equal("ok", outcomes["/b.txt"]);
+        Assert.Equal("missing", outcomes["/c.txt"]);
+        Assert.Equal("changed", outcomes["/a.txt"]);
+        Assert.Equal("changed", outcomes["/folder"]);
+        Assert.Equal("new version", File.ReadAllText(file));
+        Assert.False(File.Exists(Path.Combine(temp.Data, "b.txt")));
+        Assert.True(Directory.Exists(Path.Combine(temp.Data, "folder")));
+        var refreshed = FileAccessHelpers.ToFileItem(root, file);
+        (await http.PostAsJsonAsync(delete, new { items = new[] { refreshed } })).EnsureSuccessStatusCode();
+        Assert.False(File.Exists(file));
+    }
+
+    [Fact]
     public async Task OperationRights_AreIndependentAndRevocable()
     {
         using var temp = new TransferDirectory();
@@ -898,7 +1046,8 @@ public sealed partial class CoreBehaviorTests
         }
         async Task<int> Rename(string path, string newName)
         {
-            using var response = await phone.PostAsJsonAsync("/api/files/rename", new { rootId = root.Id, path, newName });
+            string etag = FileAccessHelpers.ToFileItem(root, Path.Combine(temp.Data, path)).Etag;
+            using var response = await phone.PostAsJsonAsync("/api/files/rename", new { rootId = root.Id, path, newName, etag });
             return (int)response.StatusCode;
         }
         Assert.Equal(403, await Rename("file.txt", "new.txt"));
@@ -1287,6 +1436,169 @@ public sealed partial class CoreBehaviorTests
         Assert.False(new StorageCapacity("id", "name", null, null).Low);
     }
 
+    [Fact]
+    public async Task Stream_RangeEventsReportOnlyNumericResponseIntervals()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var root = store.AddRoot(new AddRootRequest { Path = temp.Data, Name = "media" });
+        temp.Create("sample.mp4", "abcdefghij");
+        await using var app = await StartLoopbackAsync(store);
+        using var http = LoopbackClient(app);
+        http.DefaultRequestHeaders.Authorization = new("Bearer", store.AdminToken);
+        using var listener = new RangeListener();
+        listener.EnableEvents(StreamRangeEvents.Log, System.Diagnostics.Tracing.EventLevel.Informational);
+        string url = $"/api/stream?rootId={root.Id}&path=/sample.mp4";
+        http.DefaultRequestHeaders.Range = new(1, 5);
+        Assert.Equal("bcdef", await http.GetStringAsync(url));
+        http.DefaultRequestHeaders.Range = new(3, 15);
+        Assert.Equal("defghij", await http.GetStringAsync(url));
+        http.DefaultRequestHeaders.Range = new(100, 200);
+        using var invalid = await http.GetAsync(url);
+        Assert.Equal(HttpStatusCode.RequestedRangeNotSatisfiable, invalid.StatusCode);
+        var rows = listener.Rows.OrderBy(row => row[0]).ToArray();
+        Assert.Equal(2, rows.Length);
+        Assert.Equal(new long[] { 1, 5, 5, 10 }, rows[0][..4]);
+        Assert.Equal(new long[] { 3, 7, 7, 10 }, rows[1][..4]);
+        Assert.All(rows, row =>
+        {
+            Assert.Equal(7, row.Length);
+            Assert.True(row[4] >= 0 && row[5] >= row[4]);
+            Assert.Equal(206, row[6]);
+        });
+    }
+
+    private sealed class RangeListener : System.Diagnostics.Tracing.EventListener
+    {
+        internal readonly System.Collections.Concurrent.ConcurrentQueue<long[]> Rows = new();
+
+        protected override void OnEventWritten(System.Diagnostics.Tracing.EventWrittenEventArgs args)
+        {
+            if (args.EventId == 1 && args.EventSource.Name == "LanFileServer-StreamRanges")
+            {
+                Rows.Enqueue(args.Payload!.Select(Convert.ToInt64).ToArray());
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Stream_SessionCacheRequiresExplicitDirectDownloadOnEveryRange()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var root = store.AddRoot(new AddRootRequest { Path = temp.Data, Name = "media" });
+        temp.Create("sample.mp4", "abcdefghij");
+        var ticket = store.CreatePairTicket(TimeSpan.FromMinutes(2));
+        var pair = store.CreatePairRequest(new PairRequest { ClientId = "cache", PairCode = ticket.PairCode });
+        string? token = store.ApprovePairRequest(pair.RequestId, Permissions.ReadOnly)!.IssuedToken;
+        await using var app = await StartLoopbackAsync(store);
+        using var http = LoopbackClient(app);
+        http.DefaultRequestHeaders.Authorization = new("Bearer", token);
+        http.DefaultRequestHeaders.Range = new(1, 3);
+        async Task Check(FileRights rights, bool allowed)
+        {
+            store.UpdateClient("cache", new ClientPermissionRequest { Rights = rights });
+            using var response = await http.GetAsync($"/api/stream?rootId={root.Id}&path=/sample.mp4");
+            Assert.Equal(rights.Preview ? HttpStatusCode.PartialContent : HttpStatusCode.Forbidden, response.StatusCode);
+            Assert.Equal(allowed, response.Headers.Contains("X-LFS-Session-Cache"));
+            if (allowed)
+            {
+                Assert.Equal("allow", response.Headers.GetValues("X-LFS-Session-Cache").Single());
+            }
+        }
+        await Check(new FileRights(), true);
+        await Check(new FileRights(RequireApproval: true), false);
+        await Check(new FileRights(Download: false), false);
+        await Check(new FileRights(ProtectScreen: true), false);
+        await Check(new FileRights(Preview: false), false);
+        await Check(new FileRights(), true);
+    }
+
+    [Fact]
+    public async Task Stream_PairedRangePlaybackDoesNotSpendOrdinaryApiBudget()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var root = store.AddRoot(new AddRootRequest { Path = temp.Data, Name = "media" });
+        temp.Create("fixture.mp4", "abcdefghij");
+        var ticket = store.CreatePairTicket(TimeSpan.FromMinutes(2));
+        var pair = store.CreatePairRequest(new PairRequest { ClientId = "video", PairCode = ticket.PairCode });
+        string? token = store.ApprovePairRequest(pair.RequestId, Permissions.ReadOnly)!.IssuedToken;
+        await using var app = await StartLoopbackAsync(store);
+        using var http = LoopbackClient(app);
+        http.DefaultRequestHeaders.Authorization = new("Bearer", token);
+        string url = $"/api/stream?rootId={root.Id}&path=/fixture.mp4";
+        for (int i = 1; i <= 720; i++)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            request.Headers.Range = new(i % 8, i % 8 + 1);
+            using var response = await http.SendAsync(request);
+            Assert.True(response.StatusCode == HttpStatusCode.PartialContent, $"Range #{i}: {response.StatusCode}");
+            Assert.Equal(2, response.Content.Headers.ContentLength);
+        }
+        using var list = await http.GetAsync($"/api/files?rootId={root.Id}");
+        list.EnsureSuccessStatusCode();
+        for (int i = 1; i < 600; i++)
+        {
+            using var ping = await http.GetAsync("/api/ping");
+            ping.EnsureSuccessStatusCode();
+        }
+        using var limited = await http.GetAsync("/api/ping");
+        Assert.Equal(HttpStatusCode.TooManyRequests, limited.StatusCode);
+        Assert.Equal("frequency", limited.Headers.GetValues("X-LFS-Limit").Single());
+        Assert.NotNull(limited.Headers.RetryAfter);
+        http.DefaultRequestHeaders.Range = new(4, 5);
+        using var part = await http.GetAsync(url);
+        Assert.Equal(HttpStatusCode.PartialContent, part.StatusCode);
+        Assert.Equal(721, store.Audit.Search(path: "fixture.mp4").Total);
+    }
+
+    [Fact]
+    public async Task Stream_OptionalLoopbackThroughput()
+    {
+        if (Environment.GetEnvironmentVariable("LFS_BENCH_STREAM") != "1")
+        {
+            return;
+        }
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var root = store.AddRoot(new AddRootRequest { Path = temp.Data, Name = "bench" });
+        const int size = 128 * 1024 * 1024;
+        using (var file = File.Create(Path.Combine(temp.Data, "sample.bin")))
+        {
+            var block = new byte[1024 * 1024];
+            new Random(123).NextBytes(block);
+            for (int i = 0; i < size; i += block.Length)
+            {
+                file.Write(block);
+            }
+        }
+        await using var app = await StartLoopbackAsync(store);
+        using var http = LoopbackClient(app);
+        http.DefaultRequestHeaders.Authorization = new("Bearer", store.AdminToken);
+        async Task Read(int start, int bytes)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"/api/stream?rootId={root.Id}&path=/sample.bin");
+            request.Headers.Range = new(start, start + bytes - 1);
+            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+            Assert.Equal(HttpStatusCode.PartialContent, response.StatusCode);
+            Assert.Equal(bytes, response.Content.Headers.ContentLength);
+            await response.Content.CopyToAsync(Stream.Null);
+        }
+        await Read(0, 1024 * 1024);
+        foreach (int lanes in new[] { 1, 4 })
+        {
+            var rates = new List<double>();
+            for (int i = 0; i < 5; i++)
+            {
+                var timer = Stopwatch.StartNew();
+                await Task.WhenAll(Enumerable.Range(0, lanes).Select(n => Read(n * (size / lanes), size / lanes)));
+                rates.Add(size * 8d / timer.Elapsed.TotalSeconds / 1e6);
+            }
+            Console.WriteLine($"LFS_BENCH streams={lanes} median={rates.Order().ElementAt(2):F0} Mbps min={rates.Min():F0}");
+        }
+    }
+
     private static HttpClient LoopbackClient(WebApplication app)
     {
         var store = app.Services.GetRequiredService<ServerStore>();
@@ -1335,6 +1647,7 @@ public sealed partial class CoreBehaviorTests
         }
         builder.Services.AddSingleton(store);
         builder.Services.AddSingleton<ServerEventHub>();
+        builder.Services.AddHostedService<AuditWriter>();
         builder.Services.AddDeploymentSecurity(store);
         var app = builder.Build();
         if (cert != null)

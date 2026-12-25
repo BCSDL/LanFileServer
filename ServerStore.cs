@@ -1166,7 +1166,7 @@ public sealed partial class ServerStore
                 if (config.AccessLogs.Count > 0)
                 {
                     // 数据库先提交，再替换 JSON；任一步失败都能从原配置重试。
-                    Audit.Append(config.AccessLogs);
+                    Audit.Append(config.AccessLogs, importingLegacy: true);
                     config.AccessLogs.Clear();
                 }
                 // 桌面管理器和右键菜单也会打开配置。纯读取不能覆盖服务刚更新的状态或备份。

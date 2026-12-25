@@ -1,6 +1,8 @@
 # LanFileServer
 
-配套移动端：[LanFileServer Mobile 源码](https://github.com/BCSDL/LanFileServer-Mobile-App) · [Android 客户端下载](https://github.com/BCSDL/LanFileServer-Mobile-App/releases)。
+配套移动端：[LanFileServer Mobile 源码](https://github.com/BCSDL/LanFileServer-Mobile-App) · [Android 和 iOS 客户端下载](https://github.com/BCSDL/LanFileServer-Mobile-App/releases)。
+
+[服务端 3.1.2 下载](https://github.com/BCSDL/LanFileServer/releases/tag/v3.1.2) · [更新日志](CHANGELOG.md)。从旧版升级时请先更新移动端，再更新服务端，避免旧客户端因缺少文件版本而无法删除或重命名。
 
 服务端项目采用 [MIT 许可证](LICENSE)。第三方依赖保留各自的许可证。
 

@@ -111,6 +111,11 @@ Android 1.5.0 扫设备配对码，经 HTTPS 提交与审批。使用自签名�
 Windows 发布后执行 `LanFileServer.exe --check-storage`，应打印 `SQLite storage OK` 并正常退出。该自检仅创建临时库，不启动网络监听，不操作现有服务。
 
 - SQLite 事务导入旧记录，成功后清空旧 JSON 的 AccessLogs，保留最近 2000 条。查询接口和筛选字段不变。日志写入不再重写配置；客户端最后在线时间仍最多每分钟更新一次。出错时保留原文件，检查磁盘空间和权限，勿直接删除数据库。
+- 3.1.2 的审计库使用 SQLite WAL 和 `synchronous=FULL`。配置目录放在本机可写磁盘上，不要让多台机器从网络共享目录打开同一数据库。共享的媒体目录不受这一要求影响。服务运行时复用一个写连接，管理页以独立的只读快照查询。每 64 次提交尝试一次后台回写，回写任务不会同时运行多个；SQLite 自动回写阈值为 4096 页。每个被放行的流式分段仍提交一条记录，后台只合并已经提交的数据库页，不缓存未提交的日志。
+- 若 `/api/stream` 返回 503「审计存储暂不可用」，这次请求没有发出原文件。先检查配置盘空间、服务账号权限、数据库锁和服务错误日志，解决后重试。意外停机后保留同目录的 `lanfileserver.audit.db`、`-wal` 和 `-shm` 文件，正常启动交给 SQLite 恢复；不要手动删除日志文件或只复制主库。最近 2000 条是滚动窗口，长期留存需要另外归档。
+- 要定位视频重复读取，只在本机短时监听 EventSource `LanFileServer-StreamRanges`（事件 1，Windows ETW GUID `457bcf1f-e042-4ab5-b515-cc672300da67`）。默认不启用，开启时请在采集工具设置时限并在结束时停止监听。只让一台设备从头播放一个文件，不拖动，排除列表封面探测和其他文件。事件不带设备和路径，不能靠相同文件大小区分多个来源。
+- `/api/stream` 只对当前具有预览和直接下载权限、无需审批且无屏幕保护的请求返回 `X-LFS-Session-Cache: allow`。这不是访问凭据，不能替代下一次请求的授权和版本校验。不要在代理中统一添加此响应头。苹果端只在 HTTPS 分段响应、强 ETag 和整个播放会话的缓存许可均有效时使用受保护的临时文件；旧服务没有该响应头时仅使用内存。
+- 每条分段事件依次给出起始偏移、请求长度、响应流写出量、文件总长（均为字节）、审计耗时和总耗时（微秒）、状态（206；取消标记为 499）。以事件结束时间减去总耗时得到起始时间，按相同起始时间窗口比较。合并所有 `[起点, 起点 + 写出量)` 区间，重复率 = 1 − 合并后的总长度 / 写出量之和；没有写出时不计算。取消时不要按原申请长度计算。写出量不是设备接收确认，也不是解码进度；本事件不反映 429、503 等非分段响应。
 - 已授权的 `/api/download`、`/api/view`、`/api/stream` 返回带引号的 ETag，与列表 etag 对应。客户端续传时携带 Range 和上次响应的 If-Range 验证值，只有 206 且 Content-Range 起点一致才追加；200 必须从头写，416 重新读取元数据。该标识使用大小和 UTC 修改时间，不能替代内容哈希。临时链接不承诺断线重试免扣次数。
 
 这个项目是一个 Windows 局域网文件服务端，核心职责是：启动常驻后端、广播设备、管理共享路径、处理客户端配对、提供临时分享二维码，并注册 Windows 服务和右键菜单。
@@ -224,6 +229,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\New-Packages.ps1
 - 当前事件类型包括 `device.updated`、`network-security.changed`、`roots.changed`、`files.changed`、`pair.requested`、`pair.status`、`clients.changed`、`temp-shares.changed`。
 - 移动端预览可使用 `GET /api/preview/text` 获取文本摘要、`GET /api/stream` 做音视频或 PDF 的 range 流式读取。
 - `GET /api/files` 返回的每个项目都包含共享根目录的有效 `permission`，移动端应据此隐藏或禁用上传、删除和重命名入口。
+- 3.1.2 起，删除请求的每个 items 元素、重命名请求顶层都要带上列表返回的原始 etag 字符串（不附加 HTTP 引号）。缺失返回 428，单项版本冲突返回 412；不要自动获取新版本再执行旧操作。批量删除先检查整批授权和必填字段，随后检查每一项，读取 results 的 rootId、path、status、message；ok、missing、changed、failed 分别表示完成、已不存在、版本冲突、失败。HTTP 200 不表示每项成功。失败重试只保留原版本，需重新确认。
+- 版本依据是文件长度和最后写入时间，目录使用该目录自身的修改时间，不是递归内容快照。应用内提交互斥不能阻止外部程序同时修改，也不能识别大小和时间完全相同的替换。重要资料仍需备份。
+- 3.1.2 播放限流：通过 HTTPS 配对且有目录预览权限的单段 GET /api/stream 请求使用独立令牌桶，每 500 ms 补充 96、最多积累 192；仍共享原有的 8 个传输并发位和 2 个排队位。普通 API 每分钟 600 次的固定窗口、管理与配对专用限制不变。429 时检查 X-LFS-Limit（frequency 或 concurrency）和 Retry-After 秒数。不要用关闭限流排障。回归测试 Stream_PairedRangePlaybackDoesNotSpendOrdinaryApiBudget 只用合成文件。
+- 性能回归：在临时 PowerShell 窗口中设 `$env:LFS_BENCH_STREAM='1'`，运行 `dotnet test LanFileServer.Tests -c Release --filter FullyQualifiedName~Stream_OptionalLoopbackThroughput --logger "console;verbosity=detailed"`。比较相同总量的单路与四路 HTTPS Range 中位数。只测热缓存回环，不能作为实际无线或持续磁盘读取速度。
 - 移动端写操作使用 `POST /api/upload`、`POST /api/files/delete` 和 `POST /api/files/rename`；三者都要求客户端与共享根目录同时具有写权限，且禁止删除或重命名共享根目录本身。无效或撤销的 token 返回 `401`，已认证但权限不足返回 `403`。
 - 新增 Windows 注册表或服务逻辑时，必须同步检查安装和卸载路径。
 - 改动安装脚本后先运行 `LanFileServer.Check.cmd`，避免再次出现脚本编码或语法错误。

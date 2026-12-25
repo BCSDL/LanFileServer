@@ -40,6 +40,9 @@ public static class FileAccessHelpers
         }
     }
 
+    // 串行化应用内版本校验与最终文件操作，传输和摘要计算不持锁。
+    internal static readonly object MutationGate = new();
+
     internal static string FileVersion(long size, DateTime modifiedUtc) => $"{size}-{modifiedUtc.Ticks}";
 
     internal static async Task<bool> MatchesAsync(string path, string digest, CancellationToken token)
@@ -218,6 +221,7 @@ public static class FileAccessHelpers
             .Select(x => new FileSelection
             {
                 RootId = x.RootId.Trim(),
+                Etag = x.Etag,
                 Path = NormalizeRelativePath(x.Path)
             })
             .DistinctBy(x => $"{x.RootId}:{x.Path}", SharedRootSafety.Comparer)
@@ -254,11 +258,14 @@ public static class FileAccessHelpers
                 throw new InvalidDataException("文件校验失败");
             }
             cancellationToken.ThrowIfCancellationRequested();
-            if (mayCommit != null && !mayCommit())
+            lock (MutationGate)
             {
-                throw new UnauthorizedAccessException("共享路径或写入权限已变更");
+                if (mayCommit != null && !mayCommit())
+                {
+                    throw new UnauthorizedAccessException("共享路径或写入权限已变更");
+                }
+                File.Move(stage, destination, overwrite);
             }
-            File.Move(stage, destination, overwrite);
         }
         catch
         {

@@ -591,6 +591,10 @@ public static class HtmlPages
         </details>
         <input id="file-input" type="file" multiple hidden>
         <input id="folder-input" type="file" webkitdirectory multiple hidden>
+        <div class="row" aria-live="polite">
+            <span id="file-results" style="white-space:pre-line;overflow-wrap:anywhere;max-height:9rem;overflow:auto"></span>
+            <button id="retry-files" hidden>重试失败项</button>
+        </div>
         <div id="file-drop" class="drop-zone">拖拽文件到这里，可添加到当前共享文件夹。</div>
         <div class="table-wrap">
             <table>
@@ -1023,16 +1027,27 @@ function rootId() {
 }
 
 function selectedItems() {
-    return [...state.selected].map(value => {
-        const [rootId, ...rest] = value.split(':');
-        return { rootId, path: rest.join(':') };
-    });
+    if (!fileReady()) return [];
+    return state.files.filter(f => state.selected.has(fileKey(f))).map(f => ({
+        rootId: f.rootId, path: f.path, etag: f.etag
+    }));
+}
+
+const fileKey = file => file.rootId + ':' + file.path.replace(/^\//, '');
+let fileRequest = 0, configRequest = 0, fileView = null, loadingFiles = false, writingFiles = false;
+const fileReady = () => fileView && fileView.root === rootId() && !loadingFiles && !writingFiles;
+function batchResult(text = '', retry = null) {
+    $('file-results').textContent = text;
+    $('retry-files').hidden = !retry;
+    $('retry-files').onclick = retry;
 }
 
 async function loadConfig(options = {}) {
+    const request = ++configRequest;
     const selectedRootId = options.selectedRootId || rootId();
     const first = !state.config;
     const config = await api('/api/admin/config', { headers: headers() });
+    if (request !== configRequest) return;
     const resetUpdates = first || !updateControls();
     state.config = config;
     $('workspace-name').textContent = config.serverName;
@@ -1050,7 +1065,8 @@ async function loadConfig(options = {}) {
     $('temp-share-name').placeholder = '本次取件名称：' + state.config.defaultPickupTitle;
     $('device-info').textContent = `${state.config.serverId} | ${state.config.host}:${state.config.port} | 配置: ${state.config.configPath}`;
     renderNetworkSecurity();
-    renderRoots(selectedRootId);
+    renderRoots(options.selectedRootId || rootId() || selectedRootId);
+    if (fileView && fileView.root !== rootId()) clearView();
     renderClients();
     loadStorage();
 
@@ -1140,16 +1156,20 @@ function renderRoots(selectedRootId = '') {
     if (state.config.sharedRoots.length === 0) $('roots').innerHTML = '<tr><td colspan="4" class="muted">还没有共享路径，请先添加一个或多个文件路径。</td></tr>';
 }
 
+function clearView() {
+    fileRequest++;
+    fileView = null;
+    loadingFiles = false;
+    Object.assign(state, { path: '/', filePage: 1, fileTotalPages: 1, files: [] });
+    state.selected.clear();
+    batchResult();
+    renderFiles({ page: 1, totalPages: 1, total: 0 });
+}
+
 async function refreshFileManager(path = '/') {
-    state.path = path;
     state.filePage = 1;
-    if (rootId()) {
-        await loadFiles(path);
-    } else {
-        state.files = [];
-        state.selected.clear();
-        renderFiles({ page: 1, totalPages: 1, total: 0 });
-    }
+    if (rootId()) await loadFiles(path);
+    else clearView();
 }
 
 function renderClients() {
@@ -1409,23 +1429,48 @@ function renderLogs(items, result) {
 }
 
 async function loadFiles(path = state.path) {
-    if (!rootId()) return;
-    const params = new URLSearchParams({
-        rootId: rootId(),
-        path,
-        paged: 'true',
-        page: state.filePage,
-        pageSize: state.filePageSize,
-        sort: state.fileSort,
-        direction: state.fileDirection
-    });
-    const data = await api(`/api/files?${params}`, { headers: headers() });
-    state.path = path || '/';
-    state.files = data.items || [];
-    state.filePage = data.page || 1;
-    state.fileTotalPages = data.totalPages || 1;
-    state.selected.clear();
-    renderFiles(data);
+    const request = ++fileRequest;
+    const root = rootId();
+    if (!root) return clearView();
+    const params = new URLSearchParams({ rootId: root, path, paged: 'true', page: state.filePage,
+        pageSize: state.filePageSize, sort: state.fileSort, direction: state.fileDirection });
+    const current = () => request === fileRequest && root === rootId();
+    loadingFiles = true;
+    updateSelection();
+    try {
+        const fetchPage = () => api('/api/files?' + params, { headers: headers() });
+        let data = await fetchPage();
+        if (!current()) return;
+        if (data.page > data.totalPages && data.totalPages > 0) {
+            params.set('page', data.totalPages);
+            data = await fetchPage();
+            if (!current()) return;
+        }
+        if (!fileView || root !== fileView.root || path !== fileView.path) batchResult();
+        state.path = path || '/';
+        state.files = data.items || [];
+        state.filePage = data.page || 1;
+        state.fileTotalPages = data.totalPages || 1;
+        fileView = { root, path: state.path, page: state.filePage, size: state.filePageSize,
+            sort: state.fileSort, direction: state.fileDirection };
+        state.selected.clear();
+        renderFiles(data);
+    } catch (error) {
+        if (!current()) return;
+        if (fileView && fileView.root === root) {
+            state.path = fileView.path;
+            state.filePage = fileView.page;
+            $('file-page-size').value = state.filePageSize = fileView.size;
+            $('file-sort').value = state.fileSort = fileView.sort;
+            $('file-direction').value = state.fileDirection = fileView.direction;
+        } else clearView();
+        throw error;
+    } finally {
+        if (current()) {
+            loadingFiles = false;
+            updateSelection();
+        }
+    }
 }
 
 function renderFiles(pageResult = null) {
@@ -1441,10 +1486,11 @@ function renderFiles(pageResult = null) {
             : `<button class="name-btn" type="button" title="点击预览或打开">${fileName}</button>`;
         tr.innerHTML = `<td><input type="checkbox"></td><td>${name}</td><td>${file.type === 'folder' ? '文件夹' : '文件'}</td><td>${fmtSize(file.size)}</td><td>${fmtTime(file.modifiedTime)}</td>`;
         tr.querySelector('input').setAttribute('aria-label', '选择 ' + file.name);
+        tr.querySelector('input').checked = state.selected.has(key);
         tr.querySelector('input').onchange = e => { e.target.checked ? state.selected.add(key) : state.selected.delete(key); updateSelection(); };
         const nameButton = tr.querySelector('.name-btn');
         if (file.type === 'folder') {
-            nameButton.onclick = () => { state.filePage = 1; loadFiles(file.path); };
+            nameButton.onclick = () => { state.filePage = 1; loadFiles(file.path).catch(e => status(e.message, false)); };
         } else {
             nameButton.onclick = () => previewFile(file).catch(e => status(e.message, false));
         }
@@ -1462,11 +1508,15 @@ function renderFiles(pageResult = null) {
 }
 
 function updateSelection() {
+    const ready = fileReady();
     const count = state.selected.size;
-    $('selection-count').textContent = `已选 ${count} 项`;
-    $('zip').disabled = count === 0;
-    $('delete').disabled = count === 0;
-    $('temp-share').disabled = count === 0;
+    $('selection-count').textContent = loadingFiles ? '正在加载…' : '已选 ' + count + ' 项';
+    $('files').inert = !ready;
+    for (const id of ['root-select', 'refresh', 'parent', 'file-sort', 'file-direction', 'file-page-size']) $(id).disabled = writingFiles;
+    for (const id of ['add-files', 'add-folder', 'select-all', 'retry-files']) $(id).disabled = !ready;
+    for (const id of ['zip', 'delete', 'temp-share']) $(id).disabled = !ready || !count;
+    $('file-prev').disabled = writingFiles || loadingFiles || state.filePage <= 1;
+    $('file-next').disabled = writingFiles || loadingFiles || state.filePage >= state.fileTotalPages;
     $('select-all').checked = state.files.length > 0 && count === state.files.length;
     for (const tr of document.querySelectorAll('#files tr[data-key]')) tr.classList.toggle('selected', state.selected.has(tr.dataset.key));
 }
@@ -1633,24 +1683,36 @@ async function denyPair(id) {
 }
 
 async function uploadFiles(files) {
-    const selectedFiles = Array.from(files || []).filter(file => file && file.size >= 0);
-    if (selectedFiles.length === 0) return;
-    if (!rootId()) {
-        status('请先选择共享路径。', false);
-        return;
-    }
-
-    const form = new FormData();
-    for (const file of selectedFiles) {
-        form.append('files', file, file.webkitRelativePath || file.name);
-    }
-
+    const batch = Array.from(files || []).filter(file => file && file.size >= 0);
+    if (!batch.length) return;
+    if (!fileReady()) return status('请等待当前目录就绪。', false);
+    const origin = fileView;
+    const url = '/api/upload?' + new URLSearchParams({ rootId: origin.root, path: origin.path });
+    const failed = [], details = [];
+    let sent = 0;
+    writingFiles = true;
+    updateSelection();
     try {
-        await api(`/api/upload?rootId=${encodeURIComponent(rootId())}&path=${encodeURIComponent(state.path)}`, { method: 'POST', headers: headers(), body: form });
-        state.filePage = 1;
-        await loadFiles(state.path);
-        status(`已添加 ${selectedFiles.length} 个文件。`);
+        for (const [index, file] of batch.entries()) {
+            if (origin !== fileView || loadingFiles) break;
+            sent++;
+            const name = file.webkitRelativePath || file.name;
+            batchResult('正在上传 ' + (index + 1) + '/' + batch.length + '：' + name);
+            const form = new FormData();
+            form.append('files', file, name);
+            try {
+                await api(url, { method: 'POST', headers: headers(), body: form });
+            } catch (error) {
+                failed.push(file);
+                details.push(name + '：' + error.message);
+            }
+        }
+        if (origin !== fileView || loadingFiles) return;
+        const message = '上传成功 ' + (sent - failed.length) + '，失败 ' + failed.length + '，未发送 ' + (batch.length - sent);
+        batchResult([message, ...details].join('\n'), failed.length ? () => uploadFiles(failed) : null);
+        await loadFiles(origin.path);
     } catch (e) { status(e.message, false); }
+    finally { writingFiles = false; updateSelection(); }
 }
 
 function openRootFolderPicker() {
@@ -1769,7 +1831,7 @@ $('add-root').onclick = async () => {
     } catch (e) { status(e.message, false); }
 };
 
-$('root-select').onchange = () => { state.path = '/'; state.filePage = 1; loadFiles('/').catch(e => status(e.message, false)); };
+$('root-select').onchange = () => { clearView(); loadFiles('/').catch(e => status(e.message, false)); };
 $('parent').onclick = () => { state.filePage = 1; loadFiles(parentPath(state.path)).catch(e => status(e.message, false)); };
 $('refresh').onclick = () => loadFiles(state.path).catch(e => status(e.message, false));
 $('file-sort').onchange = e => { state.fileSort = e.target.value; state.filePage = 1; loadFiles(state.path).catch(err => status(err.message, false)); };
@@ -1788,6 +1850,7 @@ $('save-client-roots').onclick = () => saveClientRootAccess().catch(e => status(
 $('cancel-client-roots').onclick = closeClientRootEditor;
 for (const th of document.querySelectorAll('th.sortable')) {
     th.onclick = () => {
+        if (writingFiles) return;
         const nextSort = th.dataset.sort;
         state.fileDirection = state.fileSort === nextSort && state.fileDirection === 'asc' ? 'desc' : 'asc';
         state.fileSort = nextSort;
@@ -1840,12 +1903,33 @@ $('zip').onclick = async () => {
 };
 
 $('delete').onclick = async () => {
-    if (!confirm(`确定删除选中的 ${state.selected.size} 项吗？`)) return;
+    const items = selectedItems();
+    if (!items.length || !confirm('确定删除选中的 ' + items.length + ' 项吗？')) return;
+    const origin = fileView;
+    writingFiles = true;
+    updateSelection();
     try {
-        await api('/api/files/delete', { method: 'POST', headers: headers(true), body: JSON.stringify({ items: selectedItems() }) });
-        await loadFiles();
-        status('删除完成。');
-    } catch (e) { status(e.message, false); }
+        const result = await api('/api/files/delete', { method: 'POST', headers: headers(true), body: JSON.stringify({ items }) });
+        if (origin !== fileView || loadingFiles) return;
+        const errors = (result.results || []).filter(item => item.status !== 'ok');
+        batchResult([result.message, ...errors.map(item => item.path + '：' + item.message)].join('\n'));
+        const failed = new Set(errors.filter(item => item.status === 'failed').map(fileKey));
+        const retry = new Map(items.filter(item => failed.has(fileKey(item))).map(item => [fileKey(item), item.etag]));
+        state.selected.clear();
+        const generation = fileRequest + 1;
+        await loadFiles(origin.path);
+        if (generation !== fileRequest) return;
+        for (const file of state.files) {
+            if (file.etag && retry.get(fileKey(file)) === file.etag) state.selected.add(fileKey(file));
+        }
+        renderFiles();
+    } catch (e) {
+        if (origin === fileView) {
+            state.selected.clear();
+            renderFiles();
+            status(e.message, false);
+        }
+    } finally { writingFiles = false; updateSelection(); }
 };
 
 $('temp-share').onclick = async () => {

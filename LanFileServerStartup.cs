@@ -31,6 +31,7 @@ public static class LanFileServerStartup
     {
         builder.Services.AddSingleton(store);
         builder.Services.AddSingleton<ServerEventHub>();
+        builder.Services.AddHostedService<AuditWriter>();
         if (!localOnly)
         {
             builder.Services.AddHostedService<DiscoveryBroadcastService>();

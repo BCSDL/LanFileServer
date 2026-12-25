@@ -448,6 +448,9 @@ public sealed class TempShare
 /// <summary>A selected file or folder inside a shared root, or a direct physical path for context-menu sharing.</summary>
 public sealed class FileSelection
 {
+    /// <summary>文件列表返回的版本标识，删除和重命名时必填。</summary>
+    public string? Etag { get; set; }
+
     /// <summary>Shared-root id, or direct for Explorer context-menu shares.</summary>
     public string RootId { get; set; } = "";
 
@@ -652,6 +655,9 @@ public sealed class BatchFileRequest
 /// <summary>Request body for renaming one file or folder inside a shared root.</summary>
 public sealed class FileRenameRequest
 {
+    /// <summary>文件列表返回的版本标识，删除和重命名时必填。</summary>
+    public string? Etag { get; set; }
+
     /// <summary>Shared-root id containing the source item.</summary>
     public string? RootId { get; set; }
 
