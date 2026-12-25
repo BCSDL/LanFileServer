@@ -4,6 +4,8 @@
 
 - 本机和跨平台管理页分为文件管理、共享授权、设备配对、临时分享、传输日志、系统设置六个入口。待处理配对、下载审批及活动传输计数随导航显示。保留目录和勾选状态，缩小窗口时配对操作独占一行。
 - 服务端支持自选 HTTPS 更新清单、手动检查、每日提醒及跳过单版。默认不开启自动检查，无后台安装，更新源失败不影响共享。移动端独立配置。
+- [配套移动端 3.1.1](https://github.com/BCSDL/LanFileServer-Mobile-App/releases/tag/v3.1.1)（Android 版本码 22、iOS Build 23）可按需分页浏览。服务端按授权过滤、排序后返回指定页；不分页的客户端仍可获取完整列表，无需迁移共享目录或重新配对。
+- [正式版下载](https://github.com/BCSDL/LanFileServer/releases/tag/v3.1.1)包含 Windows x64 桌面安装包、开发包和 Windows、Linux、macOS 的 x64 / ARM64 无桌面版。已有 Windows 局域网服务请先备份，再按[维护说明](docs/MAINTENANCE.md)选择升级方式。
 
 ## 3.1.0 · 2026-12-25
 
