@@ -40,7 +40,15 @@ public static class FileAccessHelpers
         }
     }
 
-    private static string FileVersion(long size, DateTime modifiedUtc) => $"{size}-{modifiedUtc.Ticks}";
+    internal static string FileVersion(long size, DateTime modifiedUtc) => $"{size}-{modifiedUtc.Ticks}";
+
+    internal static async Task<bool> MatchesAsync(string path, string digest, CancellationToken token)
+    {
+        await using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+            131072, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        byte[] hash = await System.Security.Cryptography.SHA256.HashDataAsync(input, token);
+        return digest.Equals(Convert.ToHexString(hash), StringComparison.OrdinalIgnoreCase);
+    }
 
     /// <summary>
     /// Resolves a user-provided relative path under a root folder and rejects directory traversal.
@@ -224,7 +232,8 @@ public static class FileAccessHelpers
     }
 
     /// <summary>在目标目录暂存上传，完整写入并关闭文件后才替换原件。</summary>
-    public static async Task SaveUploadAsync(Stream source, string destination, CancellationToken cancellationToken)
+    public static async Task SaveUploadAsync(Stream source, string destination, CancellationToken cancellationToken,
+        Func<bool>? mayCommit = null, string? expectedSha256 = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         string directory = Path.GetDirectoryName(destination)!;
@@ -239,7 +248,15 @@ public static class FileAccessHelpers
                 await source.CopyToAsync(output, cancellationToken);
                 await output.FlushAsync(cancellationToken);
             }
+            if (expectedSha256 != null && !await MatchesAsync(stage, expectedSha256, cancellationToken))
+            {
+                throw new InvalidDataException("文件校验失败");
+            }
             cancellationToken.ThrowIfCancellationRequested();
+            if (mayCommit != null && !mayCommit())
+            {
+                throw new UnauthorizedAccessException("共享路径或写入权限已变更");
+            }
             File.Move(stage, destination, overwrite: true);
         }
         catch

@@ -133,7 +133,7 @@ internal sealed class TransferMonitor
     internal IResult NoteClient(string owner, Guid id, string kind, ClientOutcome note)
     {
         if (note.Attempt < 1 || note.State is not ("done" or "failed" or "retry") ||
-            (note.State == "done" ? note.Cause != null : note.Cause is not ("network" or "source" or "storage" or "permission" or "certificate" or "server" or "other")))
+            (note.State == "done" ? note.Cause != null : note.Cause is not ("network" or "source" or "storage" or "permission" or "certificate" or "server" or "integrity" or "other")))
         {
             return Results.BadRequest();
         }
@@ -153,6 +153,7 @@ internal sealed class TransferMonitor
                 "client-" + note.State, row.Bytes, note.Cause switch
                 {
                     "network" => "网络中断",
+                    "integrity" => "文件校验失败",
                     "source" => "源文件不可读或已变更",
                     "storage" => "手机保存失败",
                     "permission" => "权限不足",

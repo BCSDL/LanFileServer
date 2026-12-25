@@ -119,8 +119,8 @@ public static class LanFileServerEndpoints
             return Results.Ok(new
             {
                 scheme = "lan-file-access",
-                serverVersion = "2.2.0",
-                capabilities = new { thumbnails = PreviewHelpers.SupportsThumbnails, validatedRanges = true, downloadMetadata = true, resumableUploads = true, directoryUploads = true, transferHistory = true, mediaHls = MediaTools.Available, mediaTracks = MediaTools.Available },
+                serverVersion = "2.3.0",
+                capabilities = new { thumbnails = PreviewHelpers.SupportsThumbnails, validatedRanges = true, downloadMetadata = true, downloadVerification = true, resumableUploads = true, directoryUploads = true, transferHistory = true, mediaHls = MediaTools.Available, mediaTracks = MediaTools.Available },
                 version = config.Version,
                 deviceId = config.ServerId,
                 deviceName = config.ServerName,
@@ -564,6 +564,86 @@ public static class LanFileServerEndpoints
         }
     }
 
+    private static bool ValidDigest(string value) => value.Length == 64 && value.All(char.IsAsciiHexDigit);
+
+    /// <summary>在下载结束后比较暂存副本和当前源文件，不缓存摘要，也不延迟首字节。</summary>
+    private static async Task<IResult> VerifyDownloadAsync(ServerStore store, SemaphoreSlim slots,
+        HttpRequest request, string rootId, string path)
+    {
+        request.HttpContext.Response.Headers.CacheControl = "private, no-store";
+        var auth = store.Authenticate(request);
+        var root = store.FindRoot(rootId);
+        if (root == null || !CanRead(auth, root) || !EnsureRootAllowed(root, out _))
+        {
+            return WriteAccessDenied(auth);
+        }
+        string digest = request.Headers["X-Content-SHA256"].ToString();
+        string tag = request.Headers.IfMatch.ToString();
+        if (!ValidDigest(digest) || string.IsNullOrEmpty(tag))
+        {
+            return Results.BadRequest("缺少版本号或摘要格式错误");
+        }
+        string physical = root.PhysicalPath;
+        string full = FileAccessHelpers.SafePath(physical, path);
+        IResult Finish(int code, string result)
+        {
+            store.AddLog(request, auth, "download-verify", $"{root.Id}:{path}", result);
+            return Results.StatusCode(code);
+        }
+        bool SameVersion()
+        {
+            var info = new FileInfo(full);
+            return info.Exists && tag == $"\"{FileAccessHelpers.FileVersion(info.Length, info.LastWriteTimeUtc)}\"";
+        }
+        var aborted = request.HttpContext.RequestAborted;
+        if (!await slots.WaitAsync(TimeSpan.FromSeconds(2), aborted))
+        {
+            return Results.StatusCode(429);
+        }
+        try
+        {
+            if (!File.Exists(full))
+            {
+                return Finish(404, "missing");
+            }
+
+            if (!SameVersion())
+            {
+                return Finish(412, "changed");
+            }
+
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(aborted);
+            timeout.CancelAfter(TimeSpan.FromMinutes(5));
+            bool matches = await FileAccessHelpers.MatchesAsync(full, digest, timeout.Token);
+            var current = store.FindRoot(rootId);
+            var fresh = store.Authenticate(request);
+            if (current == null || !CanRead(fresh, current) || !EnsureRootAllowed(current, out _) ||
+                !physical.Equals(current.PhysicalPath, SharedRootSafety.Comparison))
+            {
+                return Finish(fresh.IsAuthenticated ? 403 : 401, "denied");
+            }
+            FileAccessHelpers.SafePath(physical, path);
+            if (!SameVersion())
+            {
+                return Finish(412, "changed");
+            }
+
+            return matches ? Finish(204, "ok") : Finish(422, "mismatch");
+        }
+        catch (OperationCanceledException) when (!aborted.IsCancellationRequested)
+        {
+            return Finish(503, "timeout");
+        }
+        catch (IOException)
+        {
+            return Finish(503, "io");
+        }
+        finally
+        {
+            slots.Release();
+        }
+    }
+
     private static void MapFileEndpoints(WebApplication app, ServerStore store, ServerEventHub eventHub)
     {
         app.MapPost("/api/files/directories", (HttpRequest request, DirectoryUpload input) =>
@@ -687,9 +767,15 @@ public static class LanFileServerEndpoints
             }
 
             request.HttpContext.Response.Headers.CacheControl = "private, no-store";
+            request.HttpContext.Response.Headers["X-LFS-Verify"] = "sha256";
             IResult OpenFile() => FileAccessHelpers.FileResult(fullPath, download: true, includeValidators: true);
             return HttpMethods.IsHead(request.Method) ? OpenFile() : Send(OpenFile);
         }).RequireRateLimiting(DeploymentSecurity.TransferRatePolicy);
+
+        var verificationSlots = new SemaphoreSlim(2, 2);
+        app.MapPost("/api/download/verify", (HttpRequest request, string rootId, string path) =>
+            VerifyDownloadAsync(store, verificationSlots, request, rootId, path))
+            .RequireRateLimiting(DeploymentSecurity.TransferRatePolicy);
 
         app.MapGet("/api/view", (HttpRequest request, string? rootId, string? path) =>
         {
@@ -863,6 +949,14 @@ public static class LanFileServerEndpoints
                 return WriteAccessDenied(auth);
             }
 
+            string physical = root.PhysicalPath;
+            bool StillWritable()
+            {
+                var current = store.FindRoot(root.Id);
+                return current != null && physical.Equals(current.PhysicalPath, SharedRootSafety.Comparison)
+                    && CanWrite(store.Authenticate(request), current) && EnsureRootAllowed(current, out _);
+            }
+
             if (!request.HasFormContentType)
             {
                 return Results.BadRequest("只支持 FormData 上传");
@@ -904,13 +998,22 @@ public static class LanFileServerEndpoints
                 return Results.BadRequest("未找到上传文件");
             }
 
-            string targetFolder = FileAccessHelpers.SafePath(root.PhysicalPath, path);
+            if (!StillWritable())
+            {
+                return WriteAccessDenied(store.Authenticate(request));
+            }
+
+            string targetFolder = FileAccessHelpers.SafePath(physical, path);
             Directory.CreateDirectory(targetFolder);
 
             var saved = new List<string>();
             var destinations = new HashSet<string>(OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
             foreach (var file in form.Files)
             {
+                if (file.Headers.TryGetValue("X-Content-SHA256", out var hash) && !ValidDigest(hash.ToString()))
+                {
+                    return Results.BadRequest("文件摘要格式错误");
+                }
                 string safeName = SafeUploadRelativePath(file.FileName);
                 string savePath = FileAccessHelpers.SafePath(targetFolder, safeName);
                 if (!destinations.Add(savePath) || FileAccessHelpers.IsUploadStage(savePath))
@@ -922,9 +1025,31 @@ public static class LanFileServerEndpoints
 
             for (int index = 0; index < saved.Count; index++)
             {
-                string savePath = FileAccessHelpers.SafePath(targetFolder, saved[index]);
-                await using var source = form.Files[index].OpenReadStream();
-                await FileAccessHelpers.SaveUploadAsync(source, savePath, cancellation);
+                if (!StillWritable())
+                {
+                    return WriteAccessDenied(store.Authenticate(request));
+                }
+
+                string ResolveDestination() => FileAccessHelpers.SafePath(FileAccessHelpers.SafePath(physical, path), saved[index]);
+                string savePath = ResolveDestination();
+                var file = form.Files[index];
+                await using var source = file.OpenReadStream();
+                try
+                {
+                    await FileAccessHelpers.SaveUploadAsync(source, savePath, cancellation,
+                        () => StillWritable() && ResolveDestination() == savePath,
+                        file.Headers["X-Content-SHA256"].FirstOrDefault());
+                }
+                catch (InvalidDataException)
+                {
+                    store.AddLog(request, auth, "upload", $"{root.Id}:{path}", "mismatch");
+                    return Results.UnprocessableEntity("上传内容校验失败，未替换该文件");
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    store.AddLog(request, auth, "upload", $"{root.Id}:{path}", "denied");
+                    return WriteAccessDenied(store.Authenticate(request));
+                }
             }
 
             store.AddLog(request, auth, "upload", $"{root.Id}:{path ?? "/"}", $"ok:{saved.Count}");

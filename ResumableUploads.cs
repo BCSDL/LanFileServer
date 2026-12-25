@@ -249,7 +249,7 @@ internal sealed class ResumableUploads
             if (item.Digest != null && !File.Exists(stage) && File.Exists(target))
             {
                 // 上一次进程可能在改名与写入完成记录之间退出。
-                if (!await Matches(target, item.Digest, token))
+                if (!await FileAccessHelpers.MatchesAsync(target, item.Digest, token))
                 {
                     return Fail(Results.Conflict(), "目标已存在或续传位置不匹配");
                 }
@@ -349,7 +349,7 @@ internal sealed class ResumableUploads
                 return Fail(Results.Conflict(), "目标已存在或续传位置不匹配");
             }
             Report(item, "verifying");
-            if (!await Matches(stage, hash, token))
+            if (!await FileAccessHelpers.MatchesAsync(stage, hash, token))
             {
 
                 return Fail(Results.UnprocessableEntity(), "文件或分块校验失败");
@@ -416,12 +416,5 @@ internal sealed class ResumableUploads
         }
         string folder = FileAccessHelpers.SafePath(root.PhysicalPath, item.File.Path);
         return Directory.Exists(folder) && !FileAccessHelpers.IsReparsePoint(Path.Combine(folder, item.StageName));
-    }
-
-    private static async Task<bool> Matches(string path, string digest, CancellationToken token)
-    {
-        await using var input = File.OpenRead(path);
-        byte[] hash = await SHA256.HashDataAsync(input, token);
-        return digest.Equals(Convert.ToHexString(hash), StringComparison.OrdinalIgnoreCase);
     }
 }

@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.IO.Compression;
+using System.Text.Json;
 using System.Net;
 using System.Net.Http.Json;
 using Microsoft.AspNetCore.Builder;
@@ -710,6 +712,119 @@ public sealed partial class CoreBehaviorTests
         Assert.DoesNotContain("device.updated", events);
     }
 
+    [Fact]
+    public async Task DownloadVerification_BindsAuthorizationVersionAndActualBytes()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var root = store.AddRoot(new AddRootRequest { Path = temp.Data, Name = "files" });
+        var file = temp.Create("test file.txt", "abcdef");
+        var timestamp = File.GetLastWriteTimeUtc(file);
+        await using var app = await StartLoopbackAsync(store);
+        using var http = LoopbackClient(app);
+        string query = $"?rootId={root.Id}&path=%2Ftest%20file.txt";
+        async Task<int> Verify(string tag, string digest)
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, "/api/download/verify" + query);
+            req.Headers.TryAddWithoutValidation("If-Match", tag);
+            req.Headers.Add("X-Content-SHA256", digest);
+            using var result = await http.SendAsync(req);
+            return (int)result.StatusCode;
+        }
+        string hash = Hash("abcdef"u8.ToArray()).ToLowerInvariant();
+        Assert.Equal(401, await Verify("*", hash));
+        http.DefaultRequestHeaders.Authorization = new("Bearer", store.AdminToken);
+        using var head = await http.SendAsync(new HttpRequestMessage(HttpMethod.Head, "/api/download" + query));
+        string version = head.Headers.ETag!.Tag;
+        Assert.Equal("sha256", head.Headers.GetValues("X-LFS-Verify").Single());
+        Assert.Equal(400, await Verify(version, "invalid"));
+        Assert.Equal(412, await Verify("*", hash));
+        Assert.Equal(204, await Verify(version, hash));
+        File.WriteAllText(file, "abcdeX");
+        File.SetLastWriteTimeUtc(file, timestamp);
+        Assert.Equal(422, await Verify(version, hash));
+        File.AppendAllText(file, "x");
+        Assert.Equal(412, await Verify(version, hash));
+        Assert.True(store.RemoveRoot(root.Id));
+        Assert.Equal(403, await Verify(version, hash));
+    }
+
+    [Fact]
+    public async Task Upload_VerifiesEachPartAndChecksAuthorityBeforeReplacing()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var root = store.AddRoot(new AddRootRequest { Path = temp.Data, Name = "files" });
+        var file = temp.Create("test.txt", "original");
+        await using var app = await StartLoopbackAsync(store);
+        using var http = LoopbackClient(app);
+        http.DefaultRequestHeaders.Authorization = new("Bearer", store.AdminToken);
+        var bytes = "replacement"u8.ToArray();
+        async Task<int> Upload(string digest)
+        {
+            using var form = new MultipartFormDataContent();
+            var content = new ByteArrayContent(bytes);
+            content.Headers.Add("X-Content-SHA256", digest);
+            form.Add(content, "files", "test.txt");
+            using var result = await http.PostAsync($"/api/upload?rootId={root.Id}&path=/", form);
+            return (int)result.StatusCode;
+        }
+        Assert.Equal(400, await Upload("invalid"));
+        Assert.Equal(422, await Upload(Hash([])));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            FileAccessHelpers.SaveUploadAsync(new MemoryStream(bytes), file, default, () => false, Hash(bytes)));
+        Assert.Equal("original", File.ReadAllText(file));
+        Assert.Empty(Directory.EnumerateFiles(temp.Data, "*.part"));
+        Assert.Equal(200, await Upload(Hash(bytes)));
+        Assert.Equal(bytes, File.ReadAllBytes(file));
+    }
+
+    [Fact]
+    public async Task Transfer_AndroidLoopback()
+    {
+        if (Environment.GetEnvironmentVariable("LFS_INTEGRITY_ANDROID") != "1")
+        {
+            return;
+        }
+        using var temp = new TransferDirectory();
+        var first = new ServerStore(AppContext.BaseDirectory);
+        var config = first.Snapshot();
+        config.SharedRoots = [new SharedRoot { Id = "test", Name = "fixtures", PhysicalPath = temp.Data }];
+        config.Clients = [new AuthorizedClient { ClientId = "sample-download", TokenHash = SecurityHelpers.Sha256("sample-only") }];
+        File.WriteAllText(first.ConfigPath, JsonSerializer.Serialize(config));
+        var store = new ServerStore(AppContext.BaseDirectory);
+        File.WriteAllBytes(Path.Combine(temp.Data, "test + #中.bin"),
+            Enumerable.Range(0, 1024 * 1024 + 17).Select(i => (byte)i).ToArray());
+        await using var app = await StartLoopbackAsync(store);
+        int port = new Uri(app.Urls.Single()).Port;
+        async Task<string> Adb(params string[] args)
+        {
+            var cmd = new ProcessStartInfo("adb") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
+            cmd.ArgumentList.Add("-d");
+            foreach (string arg in args)
+            {
+                cmd.ArgumentList.Add(arg);
+            }
+            using var command = Process.Start(cmd)!;
+            var output = await command.StandardOutput.ReadToEndAsync();
+            await command.WaitForExitAsync();
+            Assert.Equal(0, command.ExitCode);
+            return output;
+        }
+        Assert.DoesNotContain("tcp:19847", await Adb("reverse", "--list"));
+        await Adb("reverse", "tcp:19847", $"tcp:{port}");
+        try
+        {
+            var result = await Adb("shell", "am", "instrument", "-w", "-e", "integrity", "server", "-e", "testTlsPin",
+                store.ListenerCertificate!.FingerprintSha256, "com.jetbrains.kmpapp.queuecheck.test/com.jetbrains.kmpapp.downloads.QueueCheckRunner");
+            Assert.Contains("PASS: interrupted resume, mismatch rejected, retry and shared stream", result);
+        }
+        finally
+        {
+            await Adb("reverse", "--remove", "tcp:19847");
+        }
+    }
+
     private static string Hash(byte[] bytes) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
 
     private static async Task<HttpResponseMessage> ChunkAsync(HttpClient http, string url, long offset, byte[] bytes,
@@ -868,8 +983,46 @@ public sealed partial class CoreBehaviorTests
         Assert.Equal(bytes.Length, Assert.Single(store.Transfers.Snapshot()).Confirmed);
     }
 
+    [Fact]
+    public async Task Upload_RevokedDuringMultipartReadPreservesOriginal()
+    {
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var root = store.AddRoot(new AddRootRequest { Path = temp.Data, Permission = Permissions.ReadWrite });
+        var ticket = store.CreatePairTicket(TimeSpan.FromMinutes(2));
+        var pairing = store.CreatePairRequest(new PairRequest { ClientId = "mobile", PairCode = ticket.PairCode });
+        var approved = store.ApprovePairRequest(pairing.RequestId, Permissions.ReadWrite)!;
+        string file = temp.Create("test.bin", "original");
+        await using var app = await StartLoopbackAsync(store);
+        using var http = LoopbackClient(app);
+        http.DefaultRequestHeaders.Authorization = new("Bearer", approved.IssuedToken);
+        var content = new GatedChunk(new byte[128 * 1024]);
+        using var form = new MultipartFormDataContent { { content, "files", "test.bin" } };
+        var upload = http.PostAsync($"/api/upload?rootId={root.Id}", form);
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            // 前 250 ms 的进度会合并。分别等待客户端写出半包和服务端完成初次鉴权。
+            await content.Flushed.Task.WaitAsync(timeout.Token);
+            while (!store.Transfers.Snapshot().Any(x => x.Kind == "upload" && x.Status == "active"))
+            {
+                await Task.Delay(20, timeout.Token);
+            }
+            store.UpdateRoot(root.Id, new UpdateRootRequest { Permission = Permissions.ReadOnly });
+        }
+        finally
+        {
+            content.Continue.TrySetResult();
+        }
+        using var result = await upload;
+        Assert.Equal(HttpStatusCode.Forbidden, result.StatusCode);
+        Assert.Equal("original", File.ReadAllText(file));
+        Assert.Empty(Directory.EnumerateFiles(temp.Data, "*.part"));
+    }
+
     private sealed class GatedChunk(byte[] bytes) : HttpContent
     {
+        internal readonly TaskCompletionSource Flushed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Continue = new(TaskCreationOptions.RunContinuationsAsynchronously);
         protected override bool TryComputeLength(out long length)
         {
@@ -882,6 +1035,7 @@ public sealed partial class CoreBehaviorTests
             int half = bytes.Length / 2;
             await stream.WriteAsync(bytes.AsMemory(0, half));
             await stream.FlushAsync();
+            Flushed.TrySetResult();
             await Continue.Task.WaitAsync(TimeSpan.FromSeconds(15));
             await stream.WriteAsync(bytes.AsMemory(half));
         }
@@ -967,6 +1121,9 @@ public sealed partial class CoreBehaviorTests
         var reported = await client.GetFromJsonAsync<TransferMonitor.Activity>(lookup);
         Assert.Equal("storage", reported!.Client!.Cause);
         Assert.Contains(reported.History!, h => h.Status == "client-failed" && h.Reason == "手机保存失败");
+        using var mismatch = await client.PostAsJsonAsync(lookup + "/outcome", new { state = "retry", attempt = 4, cause = "integrity" });
+        mismatch.EnsureSuccessStatusCode();
+        Assert.Equal("integrity", (await client.GetFromJsonAsync<TransferMonitor.Activity>(lookup))!.Client!.Cause);
         Assert.Equal("done", reported.Status);
         Assert.Equal(HttpStatusCode.Conflict, (await client.GetAsync(url.Replace("sample.txt", "other.txt"))).StatusCode);
         client.DefaultRequestHeaders.Remove("X-Transfer-Id");

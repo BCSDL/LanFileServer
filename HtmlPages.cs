@@ -1104,7 +1104,7 @@ function renderTransfers() {
         const confirmed = t.status === 'receiving' && t.confirmed != null ? `<small>已确认可续传：${size(t.confirmed)}</small>` : '';
         const progress = percent == null ? '' : ` value="${percent}"`;
         const history = (t.history || []).map(h => `<small>${fmtTime(h.at)} · ${labels[h.status] || '-'} · ${size(h.bytes)}${h.reason ? ' · ' + escapeHtml(h.reason) : ''}</small>`).join('');
-        const cause = { network:'网络中断', source:'源文件不可读或已变更', storage:'手机保存失败', permission:'权限不足', certificate:'证书校验失败', server:'服务器返回错误', other:'未完成' };
+        const cause = { network:'网络中断', source:'源文件不可读或已变更', storage:'手机保存失败', permission:'权限不足', certificate:'证书校验失败', integrity:'文件校验失败', server:'服务器返回错误', other:'未完成' };
         const phone = t.client ? '<small>手机报告：' + (t.client.state === 'done' ? (t.kind === 'download' ? '已保存' : '上传完成') :
             (t.client.state === 'retry' ? '等待重试' : '失败') + ' · ' + (cause[t.client.cause] || '未完成')) + '</small>' : '';
         return `<tr><td>${escapeHtml(t.name)}<small>${t.kind === 'download' ? '下载' : t.kind === 'chunk' ? '分块上传' : '上传'}</small></td>
