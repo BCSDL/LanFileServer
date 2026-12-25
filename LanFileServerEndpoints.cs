@@ -119,8 +119,8 @@ public static class LanFileServerEndpoints
             return Results.Ok(new
             {
                 scheme = "lan-file-access",
-                serverVersion = "2.0.0",
-                capabilities = new { thumbnails = PreviewHelpers.SupportsThumbnails, validatedRanges = true, downloadMetadata = true, resumableUploads = true, directoryUploads = true, transferHistory = true, mediaHls = MediaTools.Available },
+                serverVersion = "2.1.0",
+                capabilities = new { thumbnails = PreviewHelpers.SupportsThumbnails, validatedRanges = true, downloadMetadata = true, resumableUploads = true, directoryUploads = true, transferHistory = true, mediaHls = MediaTools.Available, mediaTracks = MediaTools.Available },
                 version = config.Version,
                 deviceId = config.ServerId,
                 deviceName = config.ServerName,

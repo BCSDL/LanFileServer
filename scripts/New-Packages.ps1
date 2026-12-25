@@ -135,6 +135,7 @@ try {
         "LocalSecretProtector.cs",
         "MediaSessions.cs",
         "MediaTools.cs",
+        "MediaTracks.cs",
         "Models.cs",
         "PreviewHelpers.cs",
         "Program.cs",

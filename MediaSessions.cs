@@ -90,19 +90,22 @@ internal sealed class MediaSessions
         var file = Resolve(store, request, session.Root, session.Path);
         return !session.Lifetime.IsCancellationRequested && file != null &&
             file.FullName.Equals(session.FullPath, SharedRootSafety.Comparison) &&
-            file.Length == session.Size && file.LastWriteTimeUtc == session.Modified;
+            file.Length == session.Size && file.LastWriteTimeUtc == session.Modified && session.Plan.Subtitle?.Current() != false;
     }
 
     private static IResult Busy() => Results.StatusCode(429);
 
-    private async Task<IResult> Start(ServerStore store, HttpRequest request, string rootId, string path, int height, bool force, int audio)
+    private async Task<IResult> Start(ServerStore store, HttpRequest request, string rootId, string path, int height,
+        bool force, int? audio, string? subtitle, string? revision, bool inspect = false)
     {
+        request.HttpContext.Response.Headers.CacheControl = "private, no-store";
         var auth = store.Authenticate(request);
         if (!auth.IsAuthenticated)
         {
             return Results.Unauthorized();
         }
-        if (height is not (0 or 480 or 720 or 1080) || audio is < 0 or > 31)
+        if (height is not (0 or 480 or 720 or 1080) || audio is < 0 or > 31 ||
+            subtitle?.Length > 33 || (!string.IsNullOrEmpty(subtitle) && string.IsNullOrEmpty(revision)))
         {
             return Results.BadRequest();
         }
@@ -124,19 +127,40 @@ internal sealed class MediaSessions
         try
         {
             string owner = Owner(request);
-            if (_sessions.Count >= 8 || _sessions.Values.Count(s => s.Owner == owner) >= 3)
+            if (!inspect && (_sessions.Count >= 8 || _sessions.Values.Count(s => s.Owner == owner) >= 3))
             {
                 return Busy();
             }
-            var plan = await MediaTools.Probe(file.FullName, height == 0 ? settings.Height : Math.Min(height, settings.Height),
-                audio, force, cancel);
+            var tracks = await MediaTools.Inspect(file, cancel);
+            if (inspect)
+            {
+                var latest = Resolve(store, request, rootId, path);
+                if (latest == null || latest.FullName != file.FullName || latest.Length != file.Length ||
+                    latest.LastWriteTimeUtc != file.LastWriteTimeUtc || settings != _settings)
+                {
+                    return Results.StatusCode(409);
+                }
+                return Results.Ok(new { tracks.Revision, tracks.Audio, tracks.Subtitles });
+            }
+            if (revision != null && revision != tracks.Revision)
+            {
+                return Results.StatusCode(409);
+            }
+            int selected = audio ?? tracks.Audio.FirstOrDefault(t => t.Default)?.Index ?? 0;
+            var caption = tracks.Subtitles.FirstOrDefault(t => t.Id == subtitle);
+            if (selected >= Math.Max(1, tracks.Audio.Length) || (!string.IsNullOrEmpty(subtitle) && caption == null))
+            {
+                return Results.BadRequest();
+            }
+            var plan = await MediaTools.Plan(file.FullName, tracks,
+                height == 0 ? settings.Height : Math.Min(height, settings.Height), selected, force, caption, cancel);
             var session = new Session(owner, auth.ActorName, rootId, path, file, plan, settings.Engine);
             if (!Current(store, request, session) || settings != _settings)
             {
                 return Results.StatusCode(409);
             }
             _sessions[session.Id] = session;
-            return Results.Ok(new { session.Id, plan.Mode, plan.Height, duration = plan.Points[^1] });
+            return Results.Ok(new { session.Id, plan.Mode, plan.Height, plan.Audio, subtitle = caption?.Id ?? "", duration = plan.Points[^1] });
         }
         catch (Exception ex) when (ex is IOException or JsonException or KeyNotFoundException or
             InvalidOperationException or System.ComponentModel.Win32Exception or UnauthorizedAccessException)
@@ -256,8 +280,11 @@ internal sealed class MediaSessions
             }
         });
         var routes = app.MapGroup("/api/media").RequireRateLimiting(DeploymentSecurity.TransferRatePolicy);
-        routes.MapPost("/start", (HttpRequest req, string rootId, string path, int? height, bool? force, int? audio) =>
-            media.Start(store, req, rootId, path, height ?? 0, force ?? false, audio ?? 0));
+        routes.MapGet("/tracks", (HttpRequest req, string rootId, string path) =>
+            media.Start(store, req, rootId, path, 0, false, null, null, null, inspect: true));
+        routes.MapPost("/start", (HttpRequest req, string rootId, string path, int? height, bool? force, int? audio,
+            string? subtitle, string? revision) =>
+            media.Start(store, req, rootId, path, height ?? 0, force ?? false, audio, subtitle, revision));
         routes.MapGet("/{id}/index.m3u8", (HttpRequest req, string id) => media.Read(store, req, id, null));
         routes.MapGet("/{id}/{index:int}.ts", (HttpRequest req, string id, int index) => media.Read(store, req, id, index));
         routes.MapDelete("/{id}", (HttpRequest req, string id) =>
@@ -285,6 +312,8 @@ internal sealed class MediaSessions
                     name = Path.GetFileName(s.FullPath),
                     s.Plan.Mode,
                     s.Plan.Codec,
+                    audio = s.Plan.Audio + 1,
+                    subtitle = s.Plan.Subtitle?.Label,
                     s.Encoder,
                     s.Speed,
                     s.Bytes,

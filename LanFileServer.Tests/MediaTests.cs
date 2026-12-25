@@ -7,6 +7,116 @@ namespace LanFileServer.Tests;
 
 public sealed partial class CoreBehaviorTests
 {
+    private static async Task<byte[]> MediaCommand(string tool, params string[] args)
+    {
+        var settings = new ProcessStartInfo(MediaTools.Tool(tool))
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true
+        };
+        foreach (var arg in args)
+        {
+            settings.ArgumentList.Add(arg);
+        }
+        using var process = Process.Start(settings)!;
+        using var buffer = new MemoryStream();
+        await process.StandardOutput.BaseStream.CopyToAsync(buffer);
+        await process.WaitForExitAsync();
+        Assert.Equal(0, process.ExitCode);
+        return buffer.ToArray();
+    }
+
+    private static async Task<string> TrackSample(string directory)
+    {
+        string path = Path.Combine(directory, "样片 #1+2.mkv");
+        string captions = Path.ChangeExtension(path, "zh.srt");
+        File.WriteAllText(captions, "1\n00:00:04,000 --> 00:00:10,000\nCROSS SEGMENT\n\n");
+        await MediaCommand("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=black:s=320x180:r=24",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+            "-f", "srt", "-i", captions, "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:s",
+            "-c:v", "libx264", "-g", "24", "-c:a", "aac", "-metadata:s:a:0", "language=eng",
+            "-metadata:s:a:1", "language=zho", "-c:s", "srt", "-t", "16", path);
+        File.WriteAllText(captions, "1\n00:00:11,000 --> 00:00:15,000\nEXTERNAL\n\n");
+        File.WriteAllText(Path.Combine(directory, "other.srt"), "not a matching file");
+        return path;
+    }
+
+    [Fact]
+    public async Task Media_TracksAudioAndCaptionTiming()
+    {
+        if (!MediaTools.Available)
+        {
+            Assert.NotEqual("1", Environment.GetEnvironmentVariable("LFS_REQUIRE_MEDIA"));
+            return;
+        }
+        using var temp = new TransferDirectory();
+        var store = new ServerStore(AppContext.BaseDirectory);
+        var root = store.AddRoot(new AddRootRequest { Path = temp.Data, Name = "samples" });
+        var path = await TrackSample(temp.Data);
+        await using var app = await StartLoopbackAsync(store);
+        using var http = LoopbackClient(app);
+        string query = $"?rootId={root.Id}&path={Uri.EscapeDataString("/" + Path.GetFileName(path))}";
+        string start = "/api/media/start" + query;
+        Assert.Equal(HttpStatusCode.Unauthorized, (await http.GetAsync("/api/media/tracks" + query)).StatusCode);
+        http.DefaultRequestHeaders.Authorization = new("Bearer", store.AdminToken);
+        (await http.PutAsJsonAsync("/api/admin/media", new { enabled = true, height = 720, engine = "cpu" })).EnsureSuccessStatusCode();
+        var list = await http.GetFromJsonAsync<JsonElement>("/api/media/tracks" + query);
+        Assert.Equal(2, list.GetProperty("audio").GetArrayLength());
+        Assert.Contains("zho", list.GetProperty("audio")[1].GetProperty("label").GetString());
+        var captions = list.GetProperty("subtitles");
+        Assert.Equal(2, captions.GetArrayLength());
+        Assert.Equal("s0", captions[0].GetProperty("id").GetString());
+        string external = captions[1].GetProperty("id").GetString()!;
+        Assert.StartsWith("f", external);
+        Assert.False(captions[1].TryGetProperty("sidecar", out _));
+        Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsync(start + "&subtitle=s0", null)).StatusCode);
+        start += "&revision=" + list.GetProperty("revision").GetString();
+        Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsync(start + "&subtitle=other.srt", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsync(start + "&audio=2", null)).StatusCode);
+        async Task<string> Open(int audio, string caption)
+        {
+            using var response = await http.PostAsync(start + $"&audio={audio}&subtitle={caption}", null);
+            response.EnsureSuccessStatusCode();
+            var result = await response.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal(audio, result.GetProperty("audio").GetInt32());
+            Assert.Equal(caption, result.GetProperty("subtitle").GetString());
+            Assert.Equal(caption == "" ? "remux" : "video", result.GetProperty("mode").GetString());
+            return "/api/media/" + result.GetProperty("id").GetString();
+        }
+        var ts = Path.Combine(temp.Data, "output.ts");
+        for (int i = 0; i <= 1; i++)
+        {
+            var url = await Open(i, "");
+            File.WriteAllBytes(ts, await http.GetByteArrayAsync(url + "/0.ts"));
+            var probe = await MediaCommand("ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+                "stream=channels", "-of", "json", ts);
+            using var doc = JsonDocument.Parse(probe);
+            Assert.Equal(i + 1, doc.RootElement.GetProperty("streams")[0].GetProperty("channels").GetInt32());
+            (await http.DeleteAsync(url)).EnsureSuccessStatusCode();
+        }
+        async Task<bool> Lit(string url, int part, int offset)
+        {
+            File.WriteAllBytes(ts, await http.GetByteArrayAsync($"{url}/{part}.ts"));
+            var frame = await MediaCommand("ffmpeg", "-v", "error", "-i", ts, "-ss", offset.ToString(),
+                "-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1");
+            Assert.Equal(320 * 180, frame.Length);
+            return frame.Count(p => p > 100) > 10;
+        }
+        var embedded = await Open(1, "s0");
+        Assert.True(await Lit(embedded, 1, 2));
+        Assert.False(await Lit(embedded, 1, 5));
+        Assert.True(await Lit(embedded, 0, 5));
+        Assert.False(await Lit(embedded, 0, 1));
+        var sidecar = await Open(1, external);
+        Assert.True(await Lit(sidecar, 2, 1));
+        Assert.False(await Lit(sidecar, 1, 2));
+        File.Delete(Path.ChangeExtension(path, "zh.srt"));
+        Assert.Equal(HttpStatusCode.Forbidden, (await http.GetAsync(sidecar + "/2.ts")).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await http.PostAsync(start + "&subtitle=" + external, null)).StatusCode);
+        Assert.Empty(Directory.GetDirectories(AppPaths.ConfigDirectory, "captions-*"));
+    }
+
     // 可选联调：只对 USB 反向映射开放临时回环实例，测试包和服务器仅共享合成数据。
     [Fact]
     public async Task Media_AndroidLoopback()
@@ -22,20 +132,9 @@ public sealed partial class CoreBehaviorTests
         config.Clients = [new AuthorizedClient { ClientId = "sample-player", TokenHash = SecurityHelpers.Sha256("sample-only") }];
         File.WriteAllText(first.ConfigPath, JsonSerializer.Serialize(config));
         var store = new ServerStore(AppContext.BaseDirectory);
-        foreach (string ext in new[] { "mkv", "aiff" })
-        {
-            var gen = new ProcessStartInfo(MediaTools.Tool("ffmpeg")) { UseShellExecute = false, CreateNoWindow = true };
-            string[] settings = ext == "mkv" ? ["testsrc2=size=320x180:rate=24", "-c:v", "libx264", "-g", "24"] :
-                ["anullsrc=r=48000:cl=stereo", "-c:a", "pcm_s16be"];
-            foreach (string param in new[] { "-v", "error", "-f", "lavfi", "-i" }.Concat(settings).Append("-t").Append("16")
-                .Append(Path.Combine(temp.Data, $"样片 #1+2.{ext}")))
-            {
-                gen.ArgumentList.Add(param);
-            }
-            using var child = Process.Start(gen)!;
-            await child.WaitForExitAsync();
-            Assert.Equal(0, child.ExitCode);
-        }
+        await TrackSample(temp.Data);
+        await MediaCommand("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+            "-c:a", "pcm_s16be", "-t", "16", Path.Combine(temp.Data, "样片 #1+2.aiff"));
         await using var app = await StartLoopbackAsync(store);
         int port = new Uri(app.Urls.Single()).Port;
         async Task<string> Adb(params string[] args)
@@ -124,6 +223,7 @@ public sealed partial class CoreBehaviorTests
             response.EnsureSuccessStatusCode();
             var info = await response.Content.ReadFromJsonAsync<JsonElement>();
             Assert.Equal(force ? "video" : "remux", info.GetProperty("mode").GetString());
+            Assert.Equal(-1, info.GetProperty("audio").GetInt32());
             return info.GetProperty("id").GetString()!;
         }
         var id = await Open(false);
